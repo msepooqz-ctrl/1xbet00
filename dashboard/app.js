@@ -306,8 +306,28 @@
 
       const users = objList(rawUsers).map(sanitizeAdminUser);
       users.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+      const usersMap = {};
+      users.forEach((u) => {
+        usersMap[u.id] = u;
+      });
 
-      const requests = objList(rawReqs);
+      const requests = objList(rawReqs).map((r) => {
+        const uid = String(r.userId || '');
+        const u = usersMap[uid];
+        return Object.assign({}, r, {
+          id: String(r.id || ''),
+          userId: uid,
+          userName: (u && u.name) || r.userName || 'لاعب',
+          userStatus: u ? u.status : 'active',
+          kind: r.kind === 'withdraw' ? 'withdraw' : 'deposit',
+          status: r.status || 'pending',
+          amount: Number(r.amount) || 0,
+          methodId: r.methodId || '',
+          methodName: r.methodName || METHOD_LABELS[r.methodId] || r.methodId || '—',
+          walletRef: r.walletRef || '—',
+          createdAt: r.createdAt || ''
+        });
+      });
       requests.sort((a, b) => ((a.createdAt || '') < (b.createdAt || '') ? 1 : -1));
 
       const deposits = requests.filter((r) => r.kind === 'deposit');
@@ -343,6 +363,7 @@
           )
         },
         users,
+        paymentRequests: requests,
         deposits,
         withdraws,
         settings: mergeSettings(rawSettings),
@@ -372,7 +393,10 @@
       if (action === 'approve') {
         if (pr.kind === 'deposit') {
           const nextBal = Number((curBal + amt).toFixed(2));
-          await fbReq('/users/' + pr.userId, 'PATCH', { balance: nextBal });
+          const userPatch = { balance: nextBal };
+          const shouldUnban = Boolean(body.unban) && u.status === 'banned';
+          if (shouldUnban) userPatch.status = 'active';
+          await fbReq('/users/' + pr.userId, 'PATCH', userPatch);
           await fbReq('/paymentRequests/' + reqId, 'PATCH', {
             status: 'completed',
             resolvedAt: nowIso(),
@@ -403,7 +427,17 @@
             'تم شحن مبلغ ' + amtStr + ' ج.م في حسابك عبر ' + (pr.methodName || '') + ' بنجاح.' + (note ? ' (' + note + ')' : ''),
             'wallet'
           );
-          await fbAddAudit('قبول إيداع', pr.userId, amtStr + ' ج.م — ' + (pr.methodName || ''));
+          if (shouldUnban) {
+            await fbPushNotif(
+              pr.userId,
+              'تم فك الحظر عن حسابك',
+              'تمت الموافقة على إيداعك وفك الحظر عن حسابك. يمكنك الآن اللعب والسحب بشكل طبيعي.',
+              'security'
+            );
+            await fbAddAudit('قبول إيداع وفك حظر', pr.userId, amtStr + ' ج.م — ' + (pr.methodName || ''));
+          } else {
+            await fbAddAudit('قبول إيداع', pr.userId, amtStr + ' ج.م — ' + (pr.methodName || ''));
+          }
         } else {
           await fbReq('/paymentRequests/' + reqId, 'PATCH', {
             status: 'completed',
@@ -414,6 +448,19 @@
             await fbReq('/transactions/' + pr.userId + '/' + matchedTxKey, 'PATCH', {
               status: 'completed',
               title: 'سحب مقبول (' + (pr.methodName || '') + ')'
+            });
+          } else {
+            const txId = makeId('tx');
+            await fbReq('/transactions/' + pr.userId + '/' + txId, 'PUT', {
+              id: txId,
+              type: 'withdraw',
+              title: 'سحب مقبول (' + (pr.methodName || '') + ')',
+              amount: amt,
+              status: 'completed',
+              method: pr.methodName,
+              requestId: reqId,
+              createdAt: nowTimeArabic(),
+              createdAtIso: nowIso()
             });
           }
           await fbPushNotif(
@@ -460,16 +507,33 @@
       return { ok: true };
     }
 
-    // Direct balance charge / deduct
+    // Direct balance charge / deduct / set
     m = path.match(/^\/api\/admin\/users\/([^/]+)\/balance$/);
     if (m && method === 'POST') {
       const uid = decodeURIComponent(m[1]);
       const u = await fbReq('/users/' + uid, 'GET');
       if (!u) throw new Error('الحساب غير موجود');
-      const delta = Number(body.delta);
+      const curBal = Math.max(0, Number(u.balance) || 0);
       const reason = String(body.reason || '').trim();
-      if (!Number.isFinite(delta) || delta === 0) throw new Error('أدخل مبلغاً صحيحاً');
-      const nextBal = Math.max(0, Number(((Number(u.balance) || 0) + delta).toFixed(2)));
+      const mode = body.mode ? String(body.mode) : '';
+      let nextBal;
+      let delta;
+      if (mode === 'set') {
+        const amt = Number(body.amount);
+        if (!Number.isFinite(amt) || amt < 0) throw new Error('أدخل مبلغاً صحيحاً');
+        nextBal = Math.max(0, Number(amt.toFixed(2)));
+        delta = Number((nextBal - curBal).toFixed(2));
+      } else if (mode === 'add' || mode === 'subtract') {
+        const amt = Number(body.amount);
+        if (!Number.isFinite(amt) || amt <= 0) throw new Error('أدخل مبلغاً أكبر من صفر');
+        delta = mode === 'add' ? amt : -amt;
+        nextBal = Math.max(0, Number((curBal + delta).toFixed(2)));
+      } else {
+        delta = Number(body.delta);
+        if (!Number.isFinite(delta) || delta === 0) throw new Error('أدخل مبلغاً صحيحاً');
+        nextBal = Math.max(0, Number((curBal + delta).toFixed(2)));
+      }
+
       const absAmt = Math.abs(delta);
       const absStr = absAmt.toLocaleString('en-US');
 
@@ -478,26 +542,37 @@
       await fbReq('/transactions/' + uid + '/' + txId, 'PUT', {
         id: txId,
         type: 'admin',
-        title: delta > 0 ? 'تم شحن الرصيد' + (reason ? ' — ' + reason : '') : 'خصم إداري' + (reason ? ' — ' + reason : ''),
-        amount: absAmt,
+        title:
+          mode === 'set'
+            ? 'تعديل الرصيد إلى ' + nextBal.toLocaleString('en-US') + ' ج.م' + (reason ? ' — ' + reason : '')
+            : delta >= 0
+              ? 'تم شحن الرصيد' + (reason ? ' — ' + reason : '')
+              : 'خصم إداري' + (reason ? ' — ' + reason : ''),
+        amount: mode === 'set' ? nextBal : absAmt,
         status: 'completed',
-        isCredit: delta > 0,
+        isCredit: delta >= 0,
         createdAt: nowTimeArabic(),
         createdAtIso: nowIso()
       });
       await fbPushNotif(
         uid,
         delta > 0 ? 'تم شحن الرصيد' : 'تعديل رصيد الحساب',
-        delta > 0
-          ? 'تم شحن مبلغ ' + absStr + ' ج.م في حسابك بنجاح.' + (reason ? ' (' + reason + ')' : '')
-          : 'تم خصم مبلغ ' + absStr + ' ج.م من حسابك.' + (reason ? ' (' + reason + ')' : ''),
+        mode === 'set'
+          ? 'تم ضبط رصيد حسابك إلى ' + nextBal.toLocaleString('en-US') + ' ج.م.' + (reason ? ' (' + reason + ')' : '')
+          : delta > 0
+            ? 'تم شحن مبلغ ' + absStr + ' ج.م في حسابك بنجاح.' + (reason ? ' (' + reason + ')' : '')
+            : 'تم خصم مبلغ ' + absStr + ' ج.م من حسابك.' + (reason ? ' (' + reason + ')' : ''),
         'wallet'
       );
-      await fbAddAudit(delta > 0 ? 'شحن رصيد' : 'خصم رصيد', uid, (delta > 0 ? '+' : '-') + absStr + ' ج.م' + (reason ? ' — ' + reason : ''));
-      return { ok: true, balance: nextBal };
+      await fbAddAudit(
+        mode === 'set' ? 'تعيين رصيد' : delta >= 0 ? 'شحن رصيد' : 'خصم رصيد',
+        uid,
+        (mode === 'set' ? '= ' + nextBal.toLocaleString('en-US') : (delta >= 0 ? '+' : '-') + absStr) + ' ج.م' + (reason ? ' — ' + reason : '')
+      );
+      return { ok: true, balance: nextBal, user: sanitizeAdminUser(Object.assign({}, u, { balance: nextBal })) };
     }
 
-    // Update user / ban / unban / password reset
+    // Update user / ban / unban / balance / password reset
     m = path.match(/^\/api\/admin\/users\/([^/]+)$/);
     if (m && method === 'PATCH') {
       const uid = decodeURIComponent(m[1]);
@@ -505,9 +580,16 @@
       if (!u) throw new Error('الحساب غير موجود');
       const patch = {};
       if (typeof body.name === 'string' && body.name.trim()) patch.name = body.name.trim();
+      if (typeof body.middleName === 'string') patch.middleName = body.middleName.trim();
+      if (typeof body.lastName === 'string') patch.lastName = body.lastName.trim();
+      if (typeof body.email === 'string' && body.email.trim()) patch.email = body.email.trim().toLowerCase();
       if (typeof body.city === 'string' && body.city.trim()) patch.city = body.city.trim();
+      if (typeof body.currency === 'string' && body.currency.trim()) patch.currency = body.currency.trim().toUpperCase();
       if (typeof body.vipLevel === 'string' && body.vipLevel.trim()) patch.vipLevel = body.vipLevel.trim();
       if (body.status === 'active' || body.status === 'banned') patch.status = body.status;
+      if (body.balance !== undefined && Number.isFinite(Number(body.balance)) && Number(body.balance) >= 0) {
+        patch.balance = Number(Number(body.balance).toFixed(2));
+      }
       if (typeof body.newPassword === 'string' && body.newPassword.trim().length >= 4) {
         patch.passwordHash = await hashPass(body.newPassword.trim());
       }
@@ -523,7 +605,7 @@
       } else {
         await fbAddAudit('تعديل حساب', uid, Object.keys(patch).join(', '));
       }
-      return { ok: true };
+      return { ok: true, user: sanitizeAdminUser(Object.assign({}, u, patch)) };
     }
 
     // Delete user
@@ -561,6 +643,7 @@
           lastMessageText: t.lastMessageText || '',
           lastSender: t.lastSender || 'user',
           unreadAdmin,
+          unreadCount: unreadAdmin,
           totalMessages: tMsgs.length,
           user: u ? sanitizeAdminUser(u) : { id: t.userId, name: 'لاعب', balance: 0, status: 'active' }
         };
@@ -617,17 +700,29 @@
         readByUser: false,
         readByAdmin: true
       };
-      await fbReq('/supportMessages/' + uid + '/' + msgId, 'PUT', msg);
-      await fbReq('/supportThreads/' + uid, 'PUT', {
+      const thread = {
         userId: uid,
         aiPaused: true,
         updatedAt: msg.createdAt,
         lastMessageText: text.slice(0, 140),
         lastSender: 'admin'
-      });
+      };
+      await fbReq('/supportMessages/' + uid + '/' + msgId, 'PUT', msg);
+      await fbReq('/supportThreads/' + uid, 'PUT', thread);
       await fbPushNotif(uid, 'رد جديد من الدعم الفني', text.slice(0, 140), 'security');
       await fbAddAudit('رد الدعم الفني', uid, text.slice(0, 60));
-      return { ok: true, message: msg };
+      const [u, rawMsgs] = await Promise.all([
+        fbReq('/users/' + uid, 'GET'),
+        fbReq('/supportMessages/' + uid, 'GET')
+      ]);
+      const messages = objList(rawMsgs).sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+      return {
+        ok: true,
+        thread,
+        user: u ? sanitizeAdminUser(u) : { id: uid, name: 'لاعب', balance: 0, status: 'active' },
+        messages,
+        message: msg
+      };
     }
 
     // Toggle AI pause / resume on thread
@@ -828,7 +923,7 @@
       supportActiveData = data;
       // Reflect cleared unread locally
       supportThreads = supportThreads.map((t) =>
-        t.userId === userId ? Object.assign({}, t, { unreadCount: 0 }) : t
+        t.userId === userId ? Object.assign({}, t, { unreadCount: 0, unreadAdmin: 0 }) : t
       );
       if (activeView === 'support') {
         renderSupportViewPreserveInput();
@@ -976,7 +1071,7 @@
   }
 
   function openReceiptModal(dataUrl) {
-    if (!dataUrl || !/^data:image\/(png|jpeg|jpg|webp);base64,/.test(dataUrl)) {
+    if (!dataUrl || !/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(dataUrl)) {
       showToast('لا توجد صورة إيصال صالحة لهذا الطلب', 'error');
       return;
     }
@@ -1208,7 +1303,7 @@
       el('div', { className: 'section-head' }, [
         el('div', {}, [
           el('h1', { className: 'section-title', text: 'نظرة عامة على المنصة' }),
-          el('p', { className: 'section-note', text: 'تحديث تلقائي كل 5 ثوانٍ لحالة الطلبات والحسابات.' })
+          el('p', { className: 'section-note', text: 'تحديث تلقائي كل 3 ثوانٍ لحالة الطلبات والحسابات.' })
         ]),
         el('button', {
           type: 'button',
@@ -1273,7 +1368,8 @@
       ])
     );
 
-    const pendingItems = overviewData.paymentRequests.filter((r) => r.status === 'pending').slice(0, 12);
+    const allReqs = Array.isArray(overviewData.paymentRequests) ? overviewData.paymentRequests : [];
+    const pendingItems = allReqs.filter((r) => r.status === 'pending').slice(0, 12);
     root.appendChild(
       el('section', { className: 'surface' }, [
         el('div', { className: 'section-head', style: 'margin-bottom:12px;' }, [
@@ -1295,20 +1391,31 @@
     const setFilter = (f) => { if (isDep) depFilter = f; else wdFilter = f; renderView(); };
     const setSearch = (q) => { if (isDep) depSearch = q; else wdSearch = q; renderView(); };
 
+    const allReqs = Array.isArray(overviewData.paymentRequests) ? overviewData.paymentRequests : [];
     const q = currentSearch.trim().toLowerCase();
-    const list = overviewData.paymentRequests.filter((r) => {
+    const list = allReqs.filter((r) => {
       if (r.kind !== kind) return false;
       if (currentFilter !== 'all' && r.status !== currentFilter) return false;
-      if (q && !r.userId.toLowerCase().includes(q) && !(r.walletRef || '').toLowerCase().includes(q) && !(r.userName || '').toLowerCase().includes(q)) return false;
+      if (q && !String(r.userId || '').toLowerCase().includes(q) && !(r.walletRef || '').toLowerCase().includes(q) && !(r.userName || '').toLowerCase().includes(q)) return false;
       return true;
     });
 
     const searchInp = el('input', {
+      id: 'req-search-input',
       type: 'search',
       className: 'search-input',
       value: currentSearch,
       placeholder: 'بحث بالـ ID أو رقم المحفظة...',
-      onInput: (e) => setSearch(e.target.value)
+      onInput: (e) => {
+        const val = e.target.value;
+        const pos = e.target.selectionStart;
+        setSearch(val);
+        const next = document.getElementById('req-search-input');
+        if (next) {
+          next.focus();
+          if (typeof pos === 'number') next.setSelectionRange(pos, pos);
+        }
+      }
     });
 
     const tabs = ['pending', 'completed', 'rejected', 'all'].map((f) =>
@@ -1353,13 +1460,20 @@
     });
 
     const searchInp = el('input', {
+      id: 'users-search-input',
       type: 'search',
       className: 'search-input',
       value: userSearch,
       placeholder: 'بحث بالـ ID أو الاسم أو البريد...',
       onInput: (e) => {
         userSearch = e.target.value;
+        const pos = e.target.selectionStart;
         renderView();
+        const next = document.getElementById('users-search-input');
+        if (next) {
+          next.focus();
+          if (typeof pos === 'number') next.setSelectionRange(pos, pos);
+        }
       }
     });
 
