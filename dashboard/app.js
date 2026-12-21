@@ -123,7 +123,11 @@
           logout();
         }
       }
-      throw new Error(data.error || 'حدث خطأ في الاتصال بالخادم');
+      const fallback =
+        res.status === 404 || res.status === 405
+          ? 'الخادم الخلفي غير متصل على هذا الرابط (استضافة ثابتة بدون Node.js) — افتح لوحة التحكم من رابط النشر الكامل للمنصة'
+          : 'حدث خطأ في الاتصال بالخادم (' + res.status + ')';
+      throw new Error(data.error || fallback);
     }
     return data;
   }
@@ -180,6 +184,7 @@
         document.getElementById('auth-passcode-confirm').required = false;
         submitBtn.textContent = 'دخول';
       }
+      document.getElementById('auth-error').classList.add('hidden');
     } catch (err) {
       document.getElementById('auth-error').textContent = err.message;
       document.getElementById('auth-error').classList.remove('hidden');
@@ -197,7 +202,7 @@
         }
       } else if (silent && (activeView === 'settings' || activeView === 'notifications')) {
         // Preserve in-progress form edits (wallet numbers, password change, notification drafts) during background polling
-      } else if (silent && document.activeElement && document.activeElement.closest && document.activeElement.closest('#view-root')) {
+      } else if (silent && document.activeElement && document.activeElement.closest && document.activeElement.closest('#content')) {
         // Do not wipe focus when typing inside a search box or input
       } else {
         renderView();
@@ -1406,8 +1411,8 @@
   document.getElementById('auth-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const errEl = document.getElementById('auth-error');
-    const pass = document.getElementById('auth-passcode').value;
-    const confirm = document.getElementById('auth-passcode-confirm').value;
+    const pass = document.getElementById('auth-passcode').value.trim();
+    const confirm = document.getElementById('auth-passcode-confirm').value.trim();
     const btn = document.getElementById('auth-submit');
     errEl.classList.add('hidden');
 
