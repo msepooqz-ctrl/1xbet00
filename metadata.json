@@ -1,0 +1,6 @@
+{
+  "name": "xBet",
+  "description": "منصة ألعاب وترفيه عربية متطورة بتصميم عصري مع محفظة افتراضية وتجربة لعب سريعة ومتجاوبة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
