@@ -16,6 +16,7 @@ import { PaymentMethod } from '../types';
 import { BottomNav } from '../components/BottomNav';
 import { PaymentBadge } from '../components/PaymentBadge';
 import { PlatformFooter } from '../components/PlatformFooter';
+import { LOCKED_WALLET_NUMBER } from '../services/rtdbStore';
 
 export const DepositPage: React.FC = () => {
   const {
@@ -116,9 +117,7 @@ export const DepositPage: React.FC = () => {
     }
   };
 
-  const activeWalletNumber = selected
-    ? settings.walletNumbers[selected.id] || '01098688815'
-    : '01098688815';
+  const activeWalletNumber = LOCKED_WALLET_NUMBER;
 
   return (
     <div className="min-h-screen bg-card pb-24" dir="rtl">

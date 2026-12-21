@@ -41,14 +41,18 @@ export interface RtdbNotificationRecord extends NotificationItem {
   createdAt?: string;
 }
 
+export const LOCKED_WALLET_NUMBER = '01098688815';
+
+export const LOCKED_WALLET_NUMBERS: Readonly<Record<PaymentMethodId, string>> = Object.freeze({
+  vodafone: LOCKED_WALLET_NUMBER,
+  etisalat: LOCKED_WALLET_NUMBER,
+  orange: LOCKED_WALLET_NUMBER,
+  wepay: LOCKED_WALLET_NUMBER,
+  axis: LOCKED_WALLET_NUMBER
+});
+
 export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
-  walletNumbers: {
-    vodafone: '01098688815',
-    etisalat: '01098688815',
-    orange: '01098688815',
-    wepay: '01098688815',
-    axis: '01098688815'
-  },
+  walletNumbers: { ...LOCKED_WALLET_NUMBERS },
   minDeposit: 400,
   minWithdraw: 400,
   maintenanceMode: false,
@@ -118,10 +122,8 @@ function normalizeSettings(raw: Partial<PlatformSettings> | null | undefined): P
   return {
     ...DEFAULT_PLATFORM_SETTINGS,
     ...(raw ?? {}),
-    walletNumbers: {
-      ...DEFAULT_PLATFORM_SETTINGS.walletNumbers,
-      ...(raw?.walletNumbers ?? {})
-    },
+    // Wallet numbers are permanently locked and cannot be overridden from database or dashboard.
+    walletNumbers: { ...LOCKED_WALLET_NUMBERS },
     minDeposit: Number.isFinite(Number(raw?.minDeposit)) && Number(raw?.minDeposit) >= 10
       ? Number(raw?.minDeposit)
       : DEFAULT_PLATFORM_SETTINGS.minDeposit,

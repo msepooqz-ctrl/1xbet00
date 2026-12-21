@@ -143,14 +143,17 @@ const STORE_PATH = path.join(DATA_DIR, 'store.enc.json');
 const KEY_PATH = path.join(DATA_DIR, '.host.key');
 const TOKEN_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
+const LOCKED_WALLET_NUMBER = '01098688815';
+const LOCKED_WALLET_NUMBERS: Readonly<Record<PaymentMethodId, string>> = Object.freeze({
+  vodafone: LOCKED_WALLET_NUMBER,
+  etisalat: LOCKED_WALLET_NUMBER,
+  orange: LOCKED_WALLET_NUMBER,
+  wepay: LOCKED_WALLET_NUMBER,
+  axis: LOCKED_WALLET_NUMBER
+});
+
 const DEFAULT_SETTINGS: PlatformSettings = {
-  walletNumbers: {
-    vodafone: '01098688815',
-    etisalat: '01098688815',
-    orange: '01098688815',
-    wepay: '01098688815',
-    axis: '01098688815'
-  },
+  walletNumbers: { ...LOCKED_WALLET_NUMBERS },
   minDeposit: 400,
   minWithdraw: 400,
   maintenanceMode: false,
@@ -311,10 +314,7 @@ function loadStore(): StoreData {
         settings: {
           ...DEFAULT_SETTINGS,
           ...(parsed.settings ?? {}),
-          walletNumbers: {
-            ...DEFAULT_SETTINGS.walletNumbers,
-            ...(parsed.settings?.walletNumbers ?? {})
-          }
+          walletNumbers: { ...LOCKED_WALLET_NUMBERS }
         }
       };
     }
@@ -1895,16 +1895,8 @@ async function startServer() {
 
   app.patch('/api/admin/settings', adminApiLimiter, requireAdmin, (req, res) => {
     const next = req.body ?? {};
-    if (next.walletNumbers && typeof next.walletNumbers === 'object') {
-      for (const id of Object.keys(VALID_METHODS) as PaymentMethodId[]) {
-        if (next.walletNumbers[id] !== undefined) {
-          const num = cleanStr(next.walletNumbers[id], 30).replace(/[^0-9+]/g, '');
-          if (num.length >= 6) {
-            store.settings.walletNumbers[id] = num;
-          }
-        }
-      }
-    }
+    // Wallet numbers are permanently locked and cannot be modified via dashboard API.
+    store.settings.walletNumbers = { ...LOCKED_WALLET_NUMBERS };
     if (next.minDeposit !== undefined) {
       const md = Number(next.minDeposit);
       if (Number.isFinite(md) && md >= 10 && md <= 100000) {

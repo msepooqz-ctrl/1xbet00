@@ -112,14 +112,17 @@
     'https://mrwan-dd795-default-rtdb.firebaseio.com'
   ).replace(/\/$/, '');
 
+  const LOCKED_WALLET_NUMBER = '01098688815';
+  const LOCKED_WALLET_NUMBERS = Object.freeze({
+    vodafone: LOCKED_WALLET_NUMBER,
+    etisalat: LOCKED_WALLET_NUMBER,
+    orange: LOCKED_WALLET_NUMBER,
+    wepay: LOCKED_WALLET_NUMBER,
+    axis: LOCKED_WALLET_NUMBER
+  });
+
   const DEFAULT_SETTINGS = {
-    walletNumbers: {
-      vodafone: '01098688815',
-      etisalat: '01098688815',
-      orange: '01098688815',
-      wepay: '01098688815',
-      axis: '01098688815'
-    },
+    walletNumbers: Object.assign({}, LOCKED_WALLET_NUMBERS),
     minDeposit: 400,
     minWithdraw: 400,
     maintenanceMode: false,
@@ -228,7 +231,7 @@
 
   function mergeSettings(raw) {
     return Object.assign({}, DEFAULT_SETTINGS, raw || {}, {
-      walletNumbers: Object.assign({}, DEFAULT_SETTINGS.walletNumbers, (raw && raw.walletNumbers) || {}),
+      walletNumbers: Object.assign({}, LOCKED_WALLET_NUMBERS),
       minDeposit: raw && Number(raw.minDeposit) >= 10 ? Number(raw.minDeposit) : DEFAULT_SETTINGS.minDeposit,
       minWithdraw: raw && Number(raw.minWithdraw) >= 10 ? Number(raw.minWithdraw) : DEFAULT_SETTINGS.minWithdraw,
       maintenanceMode: Boolean(raw && raw.maintenanceMode),
@@ -763,17 +766,10 @@
       return { ok: true, count: recipients.length };
     }
 
-    // Update platform settings (wallet numbers, limits, announcement, maintenance)
+    // Update platform settings (limits, announcement, maintenance) — wallet numbers are permanently locked
     if (path === '/api/admin/settings' && method === 'PATCH') {
       const cur = mergeSettings(await fbReq('/settings', 'GET'));
-      if (body.walletNumbers && typeof body.walletNumbers === 'object') {
-        Object.keys(METHOD_LABELS).forEach((id) => {
-          if (body.walletNumbers[id] !== undefined) {
-            const cleaned = String(body.walletNumbers[id]).trim().replace(/[^0-9+]/g, '');
-            if (cleaned.length >= 6) cur.walletNumbers[id] = cleaned;
-          }
-        });
-      }
+      cur.walletNumbers = Object.assign({}, LOCKED_WALLET_NUMBERS);
       if (body.minDeposit !== undefined && Number(body.minDeposit) >= 10) {
         cur.minDeposit = Math.round(Number(body.minDeposit));
       }
@@ -1673,13 +1669,6 @@
     const maintChk = el('input', { type: 'checkbox' });
     maintChk.checked = Boolean(st.maintenanceMode);
 
-    const walletInputs = {};
-    const methodFields = Object.keys(METHOD_LABELS).map((id) => {
-      const inp = el('input', { type: 'text', value: (st.walletNumbers && st.walletNumbers[id]) || '' });
-      walletInputs[id] = inp;
-      return el('div', { className: 'field' }, [el('label', { text: 'رقم ' + METHOD_LABELS[id] }), inp]);
-    });
-
     const saveBtn = el('button', { type: 'submit', className: 'btn btn-primary', text: 'حفظ الإعدادات' });
     const form = el(
       'form',
@@ -1689,21 +1678,16 @@
           e.preventDefault();
           saveBtn.disabled = true;
           try {
-            const walletNumbers = {};
-            for (const id of Object.keys(walletInputs)) {
-              walletNumbers[id] = walletInputs[id].value.trim();
-            }
             await api('/api/admin/settings', {
               method: 'PATCH',
               body: {
-                walletNumbers,
                 minDeposit: Number(minDepInp.value),
                 minWithdraw: Number(minWdInp.value),
                 announcementText: annInp.value.trim(),
                 maintenanceMode: maintChk.checked
               }
             });
-            showToast('تم حفظ الأرقام والإعدادات وتحديثها في المنصة تلقائياً', 'success');
+            showToast('تم حفظ الإعدادات بنجاح (أرقام المحافظ ثابتة ومقفلة)', 'success');
             await loadOverview(false);
           } catch (err) {
             showToast(err.message, 'error');
@@ -1715,9 +1699,12 @@
       [
         el('div', { className: 'form-grid' }, [
           el('div', { className: 'field' }, [el('label', { text: 'أقل إيداع (ج.م)' }), minDepInp]),
-          el('div', { className: 'field' }, [el('label', { text: 'أقل سحب (ج.م)' }), minWdInp]),
-          ...methodFields
+          el('div', { className: 'field' }, [el('label', { text: 'أقل سحب (ج.م)' }), minWdInp])
         ]),
+        el('p', {
+          className: 'section-note',
+          text: 'أرقام محافظ الاستلام مثبتة ومقفلة نهائياً على المنصة (' + LOCKED_WALLET_NUMBER + ') ولا يمكن تعديلها من لوحة التحكم.'
+        }),
         el('div', { className: 'field' }, [el('label', { text: 'رسالة إعلان عامة' }), annInp]),
         el('label', { className: 'checkbox-row' }, [maintChk, el('span', { text: 'تفعيل وضع الصيانة (إيقاف الرهانات مؤقتاً)' })]),
         el('div', {}, [saveBtn])
