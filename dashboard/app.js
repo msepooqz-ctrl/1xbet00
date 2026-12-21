@@ -107,29 +107,602 @@
     }, 3400);
   }
 
+  const FB_DB = (
+    (window.XBET_DASHBOARD_CONFIG && window.XBET_DASHBOARD_CONFIG.FIREBASE_DB_URL) ||
+    'https://mrwan-dd795-default-rtdb.firebaseio.com'
+  ).replace(/\/$/, '');
+
+  const DEFAULT_SETTINGS = {
+    walletNumbers: {
+      vodafone: '01098688815',
+      etisalat: '01098688815',
+      orange: '01098688815',
+      wepay: '01098688815',
+      axis: '01098688815'
+    },
+    minDeposit: 400,
+    minWithdraw: 400,
+    maintenanceMode: false,
+    announcementText: ''
+  };
+
+  function makeId(prefix) {
+    const bytes = new Uint8Array(4);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+    return prefix + '_' + Date.now() + '_' + hex;
+  }
+
+  function nowIso() {
+    return new Date().toISOString();
+  }
+
+  function nowTimeArabic() {
+    return new Date().toLocaleTimeString('ar-EG', { hour: 'numeric', minute: '2-digit' });
+  }
+
+  async function sha256Hex(str) {
+    const data = new TextEncoder().encode(str);
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function hashPass(pass) {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const salt = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+    const digest = await sha256Hex(salt + ':' + pass);
+    return 'sha256$' + salt + '$' + digest;
+  }
+
+  async function verifyPass(pass, stored) {
+    if (!pass || !stored || !stored.startsWith('sha256$')) return false;
+    const parts = stored.split('$');
+    if (parts.length !== 3) return false;
+    const actual = await sha256Hex(parts[1] + ':' + pass);
+    if (actual.length !== parts[2].length) return false;
+    let diff = 0;
+    for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ parts[2].charCodeAt(i);
+    return diff === 0;
+  }
+
+  async function fbReq(path, method, body) {
+    const res = await fetch(FB_DB + path + '.json', {
+      method: method || 'GET',
+      headers: { 'Content-Type': 'application/json' },
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+    if (!res.ok) {
+      throw new Error('تعذر الاتصال بقاعدة بيانات Firebase (' + res.status + ')');
+    }
+    return res.json();
+  }
+
+  async function fbAddAudit(action, target, detail) {
+    const id = makeId('aud');
+    await fbReq('/auditLogs/' + id, 'PUT', {
+      id,
+      action: String(action || ''),
+      target: String(target || ''),
+      detail: String(detail || ''),
+      createdAt: nowIso()
+    });
+  }
+
+  async function fbPushNotif(userId, title, body, type) {
+    const id = makeId('notif');
+    await fbReq('/notifications/' + userId + '/' + id, 'PUT', {
+      id,
+      title,
+      body,
+      timeLabel: nowTimeArabic(),
+      dateGroup: 'اليوم',
+      read: false,
+      type: type || 'wallet',
+      createdAt: nowIso()
+    });
+  }
+
+  function objList(val) {
+    if (!val || typeof val !== 'object') return [];
+    return Object.values(val).filter(Boolean);
+  }
+
+  function sanitizeAdminUser(u) {
+    return {
+      id: u.id,
+      name: u.name || 'لاعب',
+      middleName: u.middleName || '',
+      lastName: u.lastName || '',
+      email: u.email || u.id + '@xbet.local',
+      currency: u.currency || 'EGP',
+      city: u.city || 'القاهرة',
+      avatarId: typeof u.avatarId === 'number' ? u.avatarId : 0,
+      vipLevel: u.vipLevel || 'VIP 1',
+      balance: Math.max(0, Number(u.balance) || 0),
+      status: u.status === 'banned' ? 'banned' : 'active',
+      createdAt: u.createdAt || nowIso(),
+      lastLoginAt: u.lastLoginAt || ''
+    };
+  }
+
+  function mergeSettings(raw) {
+    return Object.assign({}, DEFAULT_SETTINGS, raw || {}, {
+      walletNumbers: Object.assign({}, DEFAULT_SETTINGS.walletNumbers, (raw && raw.walletNumbers) || {}),
+      minDeposit: raw && Number(raw.minDeposit) >= 10 ? Number(raw.minDeposit) : DEFAULT_SETTINGS.minDeposit,
+      minWithdraw: raw && Number(raw.minWithdraw) >= 10 ? Number(raw.minWithdraw) : DEFAULT_SETTINGS.minWithdraw,
+      maintenanceMode: Boolean(raw && raw.maintenanceMode),
+      announcementText: raw && typeof raw.announcementText === 'string' ? raw.announcementText : ''
+    });
+  }
+
+  function requireSession() {
+    if (!adminToken) {
+      logout();
+      throw new Error('يرجى تسجيل الدخول أولاً');
+    }
+  }
+
   async function api(path, options) {
     const opts = options || {};
-    const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-    if (adminToken) headers.Authorization = 'Bearer ' + adminToken;
-    const res = await fetch(API_BASE + path, {
-      method: opts.method || 'GET',
-      headers,
-      body: opts.body ? JSON.stringify(opts.body) : undefined
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      if (res.status === 401 || res.status === 403) {
-        if (path !== '/api/admin/login' && path !== '/api/admin/setup') {
-          logout();
+    const method = (opts.method || 'GET').toUpperCase();
+    const body = opts.body || {};
+
+    // Admin status / setup / login
+    if (path === '/api/admin/status' && method === 'GET') {
+      const cfg = await fbReq('/adminConfig', 'GET');
+      return { needsSetup: !(cfg && cfg.passwordHash), envPassSet: false };
+    }
+
+    if (path === '/api/admin/setup' && method === 'POST') {
+      const cfg = await fbReq('/adminConfig', 'GET');
+      if (cfg && cfg.passwordHash) {
+        throw new Error('تم إعداد كلمة مرور الإدارة مسبقاً، يرجى تسجيل الدخول');
+      }
+      const pass = String(body.passcode || '').trim();
+      if (pass.length < 6) throw new Error('كلمة مرور الإدارة يجب ألا تقل عن 6 أحرف');
+      const passwordHash = await hashPass(pass);
+      await fbReq('/adminConfig', 'PUT', { passwordHash, updatedAt: nowIso() });
+      await fbAddAudit('إعداد الإدارة', 'admin', 'تم إنشاء كلمة مرور الإدارة لأول مرة');
+      return { token: makeId('adm') };
+    }
+
+    if (path === '/api/admin/login' && method === 'POST') {
+      const pass = String(body.passcode || '').trim();
+      if (!pass) throw new Error('يرجى إدخال كلمة مرور الإدارة');
+      const cfg = await fbReq('/adminConfig', 'GET');
+      if (!cfg || !cfg.passwordHash) {
+        throw new Error('يجب إعداد كلمة مرور الإدارة أولاً');
+      }
+      const ok = await verifyPass(pass, cfg.passwordHash);
+      if (!ok) throw new Error('كلمة مرور الإدارة غير صحيحة');
+      return { token: makeId('adm') };
+    }
+
+    requireSession();
+
+    if (path === '/api/admin/password' && method === 'PATCH') {
+      const cur = String(body.currentPassword || '').trim();
+      const next = String(body.newPassword || '').trim();
+      if (!cur || !next) throw new Error('يرجى إدخال كلمة المرور الحالية والجديدة');
+      if (next.length < 6) throw new Error('كلمة المرور الجديدة يجب ألا تقل عن 6 أحرف');
+      const cfg = await fbReq('/adminConfig', 'GET');
+      const ok = cfg && cfg.passwordHash ? await verifyPass(cur, cfg.passwordHash) : false;
+      if (!ok) throw new Error('كلمة المرور الحالية غير صحيحة');
+      const passwordHash = await hashPass(next);
+      await fbReq('/adminConfig', 'PUT', { passwordHash, updatedAt: nowIso() });
+      await fbAddAudit('تغيير كلمة مرور الإدارة', 'admin', 'تم تحديث كلمة مرور لوحة التحكم بنجاح');
+      return { ok: true };
+    }
+
+    if (path === '/api/admin/overview' && method === 'GET') {
+      const [rawUsers, rawReqs, rawSettings, rawLogs, rawSupMsgs] = await Promise.all([
+        fbReq('/users', 'GET'),
+        fbReq('/paymentRequests', 'GET'),
+        fbReq('/settings', 'GET'),
+        fbReq('/auditLogs', 'GET'),
+        fbReq('/supportMessages', 'GET')
+      ]);
+
+      const users = objList(rawUsers).map(sanitizeAdminUser);
+      users.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+
+      const requests = objList(rawReqs);
+      requests.sort((a, b) => ((a.createdAt || '') < (b.createdAt || '') ? 1 : -1));
+
+      const deposits = requests.filter((r) => r.kind === 'deposit');
+      const withdraws = requests.filter((r) => r.kind === 'withdraw');
+      const pendingDeposits = deposits.filter((r) => r.status === 'pending');
+      const pendingWithdraws = withdraws.filter((r) => r.status === 'pending');
+
+      let supportUnreadCount = 0;
+      if (rawSupMsgs && typeof rawSupMsgs === 'object') {
+        Object.values(rawSupMsgs).forEach((threadMap) => {
+          objList(threadMap).forEach((m) => {
+            if (m.sender === 'user' && !m.readByAdmin) supportUnreadCount++;
+          });
+        });
+      }
+
+      const auditLogs = objList(rawLogs);
+      auditLogs.sort((a, b) => ((a.createdAt || '') < (b.createdAt || '') ? 1 : -1));
+
+      return {
+        stats: {
+          usersCount: users.length,
+          bannedCount: users.filter((u) => u.status === 'banned').length,
+          pendingDepositsCount: pendingDeposits.length,
+          pendingWithdrawsCount: pendingWithdraws.length,
+          supportUnreadCount,
+          totalBalance: Number(users.reduce((acc, u) => acc + u.balance, 0).toFixed(2)),
+          totalDeposits: Number(
+            deposits.filter((r) => r.status === 'completed').reduce((acc, r) => acc + Number(r.amount || 0), 0).toFixed(2)
+          ),
+          totalWithdraws: Number(
+            withdraws.filter((r) => r.status === 'completed').reduce((acc, r) => acc + Number(r.amount || 0), 0).toFixed(2)
+          )
+        },
+        users,
+        deposits,
+        withdraws,
+        settings: mergeSettings(rawSettings),
+        auditLogs: auditLogs.slice(0, 80)
+      };
+    }
+
+    // Approve / Reject Payment Request
+    let m = path.match(/^\/api\/admin\/requests\/([^/]+)\/(approve|reject)$/);
+    if (m && method === 'POST') {
+      const reqId = decodeURIComponent(m[1]);
+      const action = m[2];
+      const note = String(body.note || '').trim();
+      const pr = await fbReq('/paymentRequests/' + reqId, 'GET');
+      if (!pr) throw new Error('الطلب غير موجود');
+      if (pr.status !== 'pending') throw new Error('تمت معالجة هذا الطلب مسبقاً');
+
+      const u = await fbReq('/users/' + pr.userId, 'GET');
+      if (!u) throw new Error('المستخدم غير موجود');
+      const amt = Number(pr.amount || 0);
+      const amtStr = amt.toLocaleString('en-US');
+      const curBal = Number(u.balance || 0);
+
+      const userTxs = (await fbReq('/transactions/' + pr.userId, 'GET')) || {};
+      const matchedTxKey = Object.keys(userTxs).find((k) => userTxs[k] && userTxs[k].requestId === reqId);
+
+      if (action === 'approve') {
+        if (pr.kind === 'deposit') {
+          const nextBal = Number((curBal + amt).toFixed(2));
+          await fbReq('/users/' + pr.userId, 'PATCH', { balance: nextBal });
+          await fbReq('/paymentRequests/' + reqId, 'PATCH', {
+            status: 'completed',
+            resolvedAt: nowIso(),
+            adminNote: note
+          });
+          if (matchedTxKey) {
+            await fbReq('/transactions/' + pr.userId + '/' + matchedTxKey, 'PATCH', {
+              status: 'completed',
+              title: 'تم شحن الرصيد (' + (pr.methodName || '') + ')'
+            });
+          } else {
+            const txId = makeId('tx');
+            await fbReq('/transactions/' + pr.userId + '/' + txId, 'PUT', {
+              id: txId,
+              type: 'deposit',
+              title: 'تم شحن الرصيد (' + (pr.methodName || '') + ')',
+              amount: amt,
+              status: 'completed',
+              method: pr.methodName,
+              requestId: reqId,
+              createdAt: nowTimeArabic(),
+              createdAtIso: nowIso()
+            });
+          }
+          await fbPushNotif(
+            pr.userId,
+            'تم شحن الرصيد',
+            'تم شحن مبلغ ' + amtStr + ' ج.م في حسابك عبر ' + (pr.methodName || '') + ' بنجاح.' + (note ? ' (' + note + ')' : ''),
+            'wallet'
+          );
+          await fbAddAudit('قبول إيداع', pr.userId, amtStr + ' ج.م — ' + (pr.methodName || ''));
+        } else {
+          await fbReq('/paymentRequests/' + reqId, 'PATCH', {
+            status: 'completed',
+            resolvedAt: nowIso(),
+            adminNote: note
+          });
+          if (matchedTxKey) {
+            await fbReq('/transactions/' + pr.userId + '/' + matchedTxKey, 'PATCH', {
+              status: 'completed',
+              title: 'سحب مقبول (' + (pr.methodName || '') + ')'
+            });
+          }
+          await fbPushNotif(
+            pr.userId,
+            'تم قبول طلب السحب',
+            'تمت الموافقة على سحب مبلغ ' + amtStr + ' ج.م عبر ' + (pr.methodName || '') + ' وتم التحويل.' + (note ? ' (' + note + ')' : ''),
+            'wallet'
+          );
+          await fbAddAudit('قبول سحب', pr.userId, amtStr + ' ج.م — ' + (pr.methodName || ''));
+        }
+      } else {
+        // Reject
+        await fbReq('/paymentRequests/' + reqId, 'PATCH', {
+          status: 'rejected',
+          resolvedAt: nowIso(),
+          adminNote: note
+        });
+        if (matchedTxKey) {
+          await fbReq('/transactions/' + pr.userId + '/' + matchedTxKey, 'PATCH', {
+            status: 'rejected',
+            title: (pr.kind === 'deposit' ? 'طلب إيداع مرفوض' : 'طلب سحب مرفوض (تم إرجاع المبلغ)') + ' (' + (pr.methodName || '') + ')'
+          });
+        }
+        if (pr.kind === 'withdraw') {
+          const refunded = Number((curBal + amt).toFixed(2));
+          await fbReq('/users/' + pr.userId, 'PATCH', { balance: refunded });
+          await fbPushNotif(
+            pr.userId,
+            'تم رفض طلب السحب',
+            'تم رفض طلب سحب مبلغ ' + amtStr + ' ج.م وإرجاع المبلغ لرصيدك تلقائياً.' + (note ? ' السبب: ' + note : ''),
+            'wallet'
+          );
+          await fbAddAudit('رفض سحب', pr.userId, amtStr + ' ج.م' + (note ? ' — ' + note : ''));
+        } else {
+          await fbPushNotif(
+            pr.userId,
+            'تم رفض الطلب',
+            'تم رفض طلب إيداع مبلغ ' + amtStr + ' ج.م عبر ' + (pr.methodName || '') + '.' + (note ? ' السبب: ' + note : ''),
+            'wallet'
+          );
+          await fbAddAudit('رفض إيداع', pr.userId, amtStr + ' ج.م' + (note ? ' — ' + note : ''));
         }
       }
-      const fallback =
-        res.status === 404 || res.status === 405
-          ? 'الخادم الخلفي غير متصل على هذا الرابط (استضافة ثابتة بدون Node.js) — افتح لوحة التحكم من رابط النشر الكامل للمنصة'
-          : 'حدث خطأ في الاتصال بالخادم (' + res.status + ')';
-      throw new Error(data.error || fallback);
+      return { ok: true };
     }
-    return data;
+
+    // Direct balance charge / deduct
+    m = path.match(/^\/api\/admin\/users\/([^/]+)\/balance$/);
+    if (m && method === 'POST') {
+      const uid = decodeURIComponent(m[1]);
+      const u = await fbReq('/users/' + uid, 'GET');
+      if (!u) throw new Error('الحساب غير موجود');
+      const delta = Number(body.delta);
+      const reason = String(body.reason || '').trim();
+      if (!Number.isFinite(delta) || delta === 0) throw new Error('أدخل مبلغاً صحيحاً');
+      const nextBal = Math.max(0, Number(((Number(u.balance) || 0) + delta).toFixed(2)));
+      const absAmt = Math.abs(delta);
+      const absStr = absAmt.toLocaleString('en-US');
+
+      await fbReq('/users/' + uid, 'PATCH', { balance: nextBal });
+      const txId = makeId('tx');
+      await fbReq('/transactions/' + uid + '/' + txId, 'PUT', {
+        id: txId,
+        type: 'admin',
+        title: delta > 0 ? 'تم شحن الرصيد' + (reason ? ' — ' + reason : '') : 'خصم إداري' + (reason ? ' — ' + reason : ''),
+        amount: absAmt,
+        status: 'completed',
+        isCredit: delta > 0,
+        createdAt: nowTimeArabic(),
+        createdAtIso: nowIso()
+      });
+      await fbPushNotif(
+        uid,
+        delta > 0 ? 'تم شحن الرصيد' : 'تعديل رصيد الحساب',
+        delta > 0
+          ? 'تم شحن مبلغ ' + absStr + ' ج.م في حسابك بنجاح.' + (reason ? ' (' + reason + ')' : '')
+          : 'تم خصم مبلغ ' + absStr + ' ج.م من حسابك.' + (reason ? ' (' + reason + ')' : ''),
+        'wallet'
+      );
+      await fbAddAudit(delta > 0 ? 'شحن رصيد' : 'خصم رصيد', uid, (delta > 0 ? '+' : '-') + absStr + ' ج.م' + (reason ? ' — ' + reason : ''));
+      return { ok: true, balance: nextBal };
+    }
+
+    // Update user / ban / unban / password reset
+    m = path.match(/^\/api\/admin\/users\/([^/]+)$/);
+    if (m && method === 'PATCH') {
+      const uid = decodeURIComponent(m[1]);
+      const u = await fbReq('/users/' + uid, 'GET');
+      if (!u) throw new Error('الحساب غير موجود');
+      const patch = {};
+      if (typeof body.name === 'string' && body.name.trim()) patch.name = body.name.trim();
+      if (typeof body.city === 'string' && body.city.trim()) patch.city = body.city.trim();
+      if (typeof body.vipLevel === 'string' && body.vipLevel.trim()) patch.vipLevel = body.vipLevel.trim();
+      if (body.status === 'active' || body.status === 'banned') patch.status = body.status;
+      if (typeof body.newPassword === 'string' && body.newPassword.trim().length >= 4) {
+        patch.passwordHash = await hashPass(body.newPassword.trim());
+      }
+      await fbReq('/users/' + uid, 'PATCH', patch);
+      if (patch.status && patch.status !== u.status) {
+        if (patch.status === 'banned') {
+          await fbPushNotif(uid, 'تم حظر حسابك مؤقتاً', 'تم حظر حسابك من اللعب والسحب مؤقتاً. لاستكمال اللعب، قم بعمل طلب إيداع جديد وموافقة الإدارة.', 'security');
+          await fbAddAudit('حظر حساب', uid, 'تم حظر الحساب');
+        } else {
+          await fbPushNotif(uid, 'تم فك الحظر عن حسابك', 'أصبح حسابك نشطاً الآن ويمكنك اللعب والسحب بشكل طبيعي.', 'security');
+          await fbAddAudit('فك حظر', uid, 'تم إعادة تفعيل الحساب');
+        }
+      } else {
+        await fbAddAudit('تعديل حساب', uid, Object.keys(patch).join(', '));
+      }
+      return { ok: true };
+    }
+
+    // Delete user
+    if (m && method === 'DELETE') {
+      const uid = decodeURIComponent(m[1]);
+      await Promise.all([
+        fbReq('/users/' + uid, 'DELETE'),
+        fbReq('/transactions/' + uid, 'DELETE'),
+        fbReq('/notifications/' + uid, 'DELETE'),
+        fbReq('/supportThreads/' + uid, 'DELETE'),
+        fbReq('/supportMessages/' + uid, 'DELETE')
+      ]);
+      await fbAddAudit('حذف حساب', uid, 'تم حذف الحساب وبياناته');
+      return { ok: true };
+    }
+
+    // Support threads list
+    if (path === '/api/admin/support/threads' && method === 'GET') {
+      const [rawThreads, rawUsers, rawMsgs] = await Promise.all([
+        fbReq('/supportThreads', 'GET'),
+        fbReq('/users', 'GET'),
+        fbReq('/supportMessages', 'GET')
+      ]);
+      const usersMap = rawUsers && typeof rawUsers === 'object' ? rawUsers : {};
+      const msgsMap = rawMsgs && typeof rawMsgs === 'object' ? rawMsgs : {};
+
+      const threads = objList(rawThreads).map((t) => {
+        const u = usersMap[t.userId];
+        const tMsgs = objList(msgsMap[t.userId]);
+        const unreadAdmin = tMsgs.filter((msg) => msg.sender === 'user' && !msg.readByAdmin).length;
+        return {
+          userId: t.userId,
+          aiPaused: Boolean(t.aiPaused),
+          updatedAt: t.updatedAt || '',
+          lastMessageText: t.lastMessageText || '',
+          lastSender: t.lastSender || 'user',
+          unreadAdmin,
+          totalMessages: tMsgs.length,
+          user: u ? sanitizeAdminUser(u) : { id: t.userId, name: 'لاعب', balance: 0, status: 'active' }
+        };
+      });
+      threads.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+      return { threads };
+    }
+
+    // Single support thread
+    m = path.match(/^\/api\/admin\/support\/threads\/([^/]+)$/);
+    if (m && method === 'GET') {
+      const uid = decodeURIComponent(m[1]);
+      const [t, u, rawMsgs] = await Promise.all([
+        fbReq('/supportThreads/' + uid, 'GET'),
+        fbReq('/users/' + uid, 'GET'),
+        fbReq('/supportMessages/' + uid, 'GET')
+      ]);
+      const messages = objList(rawMsgs).sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+      // Mark user messages read by admin
+      for (const msg of messages) {
+        if (msg.sender === 'user' && !msg.readByAdmin) {
+          await fbReq('/supportMessages/' + uid + '/' + msg.id, 'PATCH', { readByAdmin: true });
+          msg.readByAdmin = true;
+        }
+      }
+      const thread = t || {
+        userId: uid,
+        aiPaused: false,
+        updatedAt: nowIso(),
+        lastMessageText: '',
+        lastSender: 'user'
+      };
+      return {
+        thread,
+        user: u ? sanitizeAdminUser(u) : { id: uid, name: 'لاعب', balance: 0, status: 'active' },
+        messages
+      };
+    }
+
+    // Admin reply to specific user thread (pauses AI automatically)
+    m = path.match(/^\/api\/admin\/support\/threads\/([^/]+)\/reply$/);
+    if (m && method === 'POST') {
+      const uid = decodeURIComponent(m[1]);
+      const text = String(body.text || '').trim().slice(0, 1500);
+      if (!text) throw new Error('اكتب رسالة الرد أولاً');
+      const msgId = makeId('sup');
+      const msg = {
+        id: msgId,
+        userId: uid,
+        sender: 'admin',
+        text,
+        createdAt: nowIso(),
+        timeLabel: nowTimeArabic(),
+        readByUser: false,
+        readByAdmin: true
+      };
+      await fbReq('/supportMessages/' + uid + '/' + msgId, 'PUT', msg);
+      await fbReq('/supportThreads/' + uid, 'PUT', {
+        userId: uid,
+        aiPaused: true,
+        updatedAt: msg.createdAt,
+        lastMessageText: text.slice(0, 140),
+        lastSender: 'admin'
+      });
+      await fbPushNotif(uid, 'رد جديد من الدعم الفني', text.slice(0, 140), 'security');
+      await fbAddAudit('رد الدعم الفني', uid, text.slice(0, 60));
+      return { ok: true, message: msg };
+    }
+
+    // Toggle AI pause / resume on thread
+    m = path.match(/^\/api\/admin\/support\/threads\/([^/]+)\/mode$/);
+    if (m && method === 'PATCH') {
+      const uid = decodeURIComponent(m[1]);
+      const aiPaused = Boolean(body.aiPaused);
+      const cur = (await fbReq('/supportThreads/' + uid, 'GET')) || {
+        userId: uid,
+        updatedAt: nowIso(),
+        lastMessageText: '',
+        lastSender: 'admin'
+      };
+      await fbReq('/supportThreads/' + uid, 'PUT', Object.assign({}, cur, { userId: uid, aiPaused }));
+      await fbAddAudit(aiPaused ? 'إيقاف AI للدعم' : 'تفعيل AI للدعم', uid, '');
+      return { ok: true, aiPaused };
+    }
+
+    // Broadcast notification to one user or ALL users
+    if (path === '/api/admin/notifications' && method === 'POST') {
+      const title = String(body.title || '').trim();
+      const text = String(body.body || '').trim();
+      const targetUserId = String(body.userId || '').trim();
+      const notifType = body.type || 'wallet';
+      if (!title || !text) throw new Error('يرجى إدخال عنوان ونص الإشعار');
+
+      let recipients = [];
+      if (targetUserId && targetUserId.toLowerCase() !== 'all') {
+        const u = await fbReq('/users/' + targetUserId, 'GET');
+        if (!u) throw new Error('لم يتم العثور على حساب بهذا الـ ID');
+        recipients = [targetUserId];
+      } else {
+        const rawUsers = await fbReq('/users', 'GET');
+        recipients = objList(rawUsers).map((u) => u.id);
+      }
+      await Promise.all(recipients.map((uid) => fbPushNotif(uid, title, text, notifType)));
+      await fbAddAudit('إرسال إشعار', targetUserId || 'الجميع', title);
+      return { ok: true, count: recipients.length };
+    }
+
+    // Update platform settings (wallet numbers, limits, announcement, maintenance)
+    if (path === '/api/admin/settings' && method === 'PATCH') {
+      const cur = mergeSettings(await fbReq('/settings', 'GET'));
+      if (body.walletNumbers && typeof body.walletNumbers === 'object') {
+        Object.keys(METHOD_LABELS).forEach((id) => {
+          if (body.walletNumbers[id] !== undefined) {
+            const cleaned = String(body.walletNumbers[id]).trim().replace(/[^0-9+]/g, '');
+            if (cleaned.length >= 6) cur.walletNumbers[id] = cleaned;
+          }
+        });
+      }
+      if (body.minDeposit !== undefined && Number(body.minDeposit) >= 10) {
+        cur.minDeposit = Math.round(Number(body.minDeposit));
+      }
+      if (body.minWithdraw !== undefined && Number(body.minWithdraw) >= 10) {
+        cur.minWithdraw = Math.round(Number(body.minWithdraw));
+      }
+      if (typeof body.maintenanceMode === 'boolean') cur.maintenanceMode = body.maintenanceMode;
+      if (body.announcementText !== undefined) cur.announcementText = String(body.announcementText).trim().slice(0, 240);
+
+      await fbReq('/settings', 'PUT', cur);
+      await fbAddAudit('تحديث الإعدادات', 'platform', 'أقل إيداع: ' + cur.minDeposit + ' | صيانة: ' + (cur.maintenanceMode ? 'نعم' : 'لا'));
+      return { settings: cur };
+    }
+
+    // Reset all user balances
+    if (path === '/api/admin/reset-balances' && method === 'POST') {
+      const rawUsers = await fbReq('/users', 'GET');
+      const ids = objList(rawUsers).map((u) => u.id);
+      await Promise.all(ids.map((uid) => fbReq('/users/' + uid, 'PATCH', { balance: 0 })));
+      await fbAddAudit('تصفير جميع الأرصدة', 'الجميع', 'تم تصفير ' + ids.length + ' حساب');
+      return { ok: true, count: ids.length };
+    }
+
+    throw new Error('عملية غير مدعومة: ' + path);
   }
 
   // Modal helpers

@@ -65,7 +65,7 @@ export const AppleOfFortunePage: React.FC = () => {
   const [errorMsg, setErrorMsg] = useState('');
   const [lastResultPayout, setLastResultPayout] = useState(0);
   const [isRevealing, setIsRevealing] = useState(false);
-  const [showApplesPreview, setShowApplesPreview] = useState(true);
+  const [showHintBar, setShowHintBar] = useState(true);
 
   const sceneRef = useRef<HTMLDivElement | null>(null);
   const timeoutsRef = useRef<number[]>([]);
@@ -354,10 +354,72 @@ export const AppleOfFortunePage: React.FC = () => {
 
   const stakeInputChars = Math.max(2.3, stakeText.length * 0.65 + 0.6);
 
+  const hintRowIdx = phase === 'idle' ? 0 : Math.min(activeRow, ROWS - 1);
+  const hintRowCells = board[hintRowIdx] ?? [];
+  const safeColsLabel = hintRowCells
+    .map((c, idx) => (!c.isBad ? idx + 1 : null))
+    .filter((v): v is number => v !== null)
+    .join('، ');
+
   return (
     <div className="ja-game">
       <div className="sticky top-0 z-40" dir="rtl">
         <AppHeader compact showBack />
+      </div>
+
+      {/* Top hint bar showing where the fresh apple is for the active row */}
+      <div className="ja-hint-bar" dir="rtl" role="status" aria-live="polite">
+        <div className="ja-hint-bar-inner">
+          <div className="ja-hint-bar-info">
+            <span className="ja-hint-bar-title">التفاحة السليمة</span>
+            {showHintBar && safeColsLabel ? (
+              <span className="ja-hint-bar-sub">
+                صف {hintRowIdx + 1} · رقم: <strong className="tabular-nums">{safeColsLabel}</strong>
+              </span>
+            ) : !showHintBar ? (
+              <span className="ja-hint-bar-sub">مخفي</span>
+            ) : null}
+          </div>
+
+          {showHintBar && (
+            <div className="ja-hint-slots" dir="ltr" aria-label="مواقع التفاح السليم من اليسار لليمين">
+              {hintRowCells.map((c, colIdx) => {
+                const isSafe = !c.isBad;
+                return (
+                  <div
+                    key={colIdx}
+                    className={`ja-hint-slot ${isSafe ? 'is-good' : 'is-bad'}`}
+                    title={isSafe ? `عمود ${colIdx + 1}: تفاحة سليمة` : `عمود ${colIdx + 1}: فاسدة`}
+                  >
+                    <img
+                      src={isSafe ? GOOD_APPLE_IMG : ROTTEN_APPLE_IMG}
+                      alt={isSafe ? `سليمة ${colIdx + 1}` : `فاسدة ${colIdx + 1}`}
+                      draggable={false}
+                    />
+                    <span className="ja-hint-slot-num tabular-nums">{colIdx + 1}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <button
+            type="button"
+            aria-label={showHintBar ? 'إخفاء شريط التفاحة السليمة' : 'إظهار شريط التفاحة السليمة'}
+            aria-pressed={showHintBar}
+            onClick={() => {
+              setShowHintBar((v) => !v);
+              if (soundEnabled) sfx.click();
+            }}
+            className={`ja-hint-eye cursor-pointer ${showHintBar ? 'is-on' : ''}`}
+          >
+            {showHintBar ? (
+              <Eye className="h-4 w-4" aria-hidden="true" />
+            ) : (
+              <EyeOff className="h-4 w-4" aria-hidden="true" />
+            )}
+          </button>
+        </div>
       </div>
 
       <div
@@ -367,9 +429,6 @@ export const AppleOfFortunePage: React.FC = () => {
           backgroundImage: `url("${JUNGLE_BG}")`
         }}
       >
-        <div className="ja-fireflies" aria-hidden="true">
-          <i /><i /><i /><i /><i /><i /><i /><i />
-        </div>
         <div
           className="ja-stage"
           dir="ltr"
@@ -395,26 +454,6 @@ export const AppleOfFortunePage: React.FC = () => {
           >
             APPLE OF FORTUNE
           </h1>
-
-          <button
-            type="button"
-            aria-label={showApplesPreview ? 'إخفاء التفاح قبل الاختيار' : 'إظهار التفاح قبل الاختيار'}
-            aria-pressed={showApplesPreview}
-            onClick={() => {
-              setShowApplesPreview((v) => !v);
-              if (soundEnabled) sfx.click();
-            }}
-            dir="rtl"
-            className={`ja-press ja-abs ja-peek-toggle cursor-pointer ${showApplesPreview ? 'is-on' : ''}`}
-            style={{ left: '-14px', top: '152px', height: '56px', fontSize: '21px' }}
-          >
-            {showApplesPreview ? (
-              <Eye className="h-7 w-7 shrink-0" aria-hidden="true" />
-            ) : (
-              <EyeOff className="h-7 w-7 shrink-0" aria-hidden="true" />
-            )}
-            <span className="whitespace-nowrap">كشف التفاح</span>
-          </button>
 
           <button
             type="button"
@@ -469,10 +508,6 @@ export const AppleOfFortunePage: React.FC = () => {
                       height: `${CELL_SIZE}px`
                     }}
                   >
-                    {(isActiveRow || isIdleFirstRow) && (
-                      <div className="ja-row-spotlight" aria-hidden="true" />
-                    )}
-
                     <div
                       className={`ja-abs ja-pill ${
                         isActiveRow || isIdleFirstRow || isPassedRow ? 'is-active' : ''
@@ -519,8 +554,6 @@ export const AppleOfFortunePage: React.FC = () => {
                             zIndex: cell.picked ? 6 : isRowLive ? 3 : 1
                           }}
                         >
-                          <span className="ja-contact-shadow" aria-hidden="true" />
-
                           {isPickedGood && (
                             <>
                               <span className="ja-halo-good" aria-hidden="true" />
@@ -539,7 +572,7 @@ export const AppleOfFortunePage: React.FC = () => {
                               transitionDelay: cell.revealDelay ? `${cell.revealDelay}ms` : '0ms'
                             }}
                           >
-                            {/* Front face: wooden/mushroom cover + realistic translucent apple preview before picking */}
+                            {/* Front face: original wooden/mushroom cover */}
                             <div className="ja-cell-face ja-cell-front">
                               <img
                                 alt=""
@@ -548,28 +581,8 @@ export const AppleOfFortunePage: React.FC = () => {
                                 decoding="sync"
                                 src={showActiveCover ? MUSHROOM_IMG : WOOD_IMG}
                                 className={isRowLive ? 'ja-active-disc' : 'ja-disc-shadow'}
-                                style={{
-                                  opacity: showApplesPreview && !cell.revealed ? frontOpacity * 0.48 : frontOpacity
-                                }}
+                                style={{ opacity: frontOpacity }}
                               />
-                              {showApplesPreview && !cell.revealed && (
-                                <div
-                                  className={`ja-peek-overlay ${
-                                    cell.isBad ? 'is-bad' : 'is-good'
-                                  } ${isActiveRow || isIdleFirstRow ? '' : 'is-subtle'}`}
-                                  aria-hidden="true"
-                                >
-                                  <img
-                                    alt=""
-                                    draggable={false}
-                                    loading="eager"
-                                    decoding="sync"
-                                    src={cell.isBad ? ROTTEN_APPLE_IMG : GOOD_APPLE_IMG}
-                                    className={`ja-peek-apple ${cell.isBad ? 'is-bad' : 'is-good'}`}
-                                  />
-                                  <span className="ja-peek-shine" />
-                                </div>
-                              )}
                             </div>
 
                             {/* Back face: exact good/bitten apple sprite */}

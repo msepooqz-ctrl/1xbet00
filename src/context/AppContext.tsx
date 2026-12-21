@@ -21,6 +21,27 @@ import {
   UserProfile
 } from '../types';
 import { sfx } from '../utils/sound';
+import {
+  DEFAULT_PLATFORM_SETTINGS,
+  FullUserSnapshot,
+  INITIAL_CRASH_HISTORY,
+  adjustBalanceGameRtdb,
+  getSettingsRtdb,
+  loadFullUserSnapshot,
+  loginRtdb,
+  markAllNotificationsReadRtdb,
+  markNotificationReadRtdb,
+  registerEmailRtdb,
+  registerOneClickRtdb,
+  saveCrashHistoryRtdb,
+  saveFavoritesRtdb,
+  submitDepositRtdb,
+  submitWithdrawRtdb,
+  subscribeSettingsRtdb,
+  subscribeUserLiveRtdb,
+  updatePasswordRtdb,
+  updateProfileRtdb
+} from '../services/rtdbStore';
 
 const SOUND_PREF_KEY = 'xbet_sound_pref_v1';
 
@@ -37,20 +58,6 @@ const VALID_ROUTES: AppRoute[] = [
   '/settings'
 ];
 
-const DEFAULT_SETTINGS: PlatformSettings = {
-  walletNumbers: {
-    vodafone: '01098688815',
-    etisalat: '01098688815',
-    orange: '01098688815',
-    wepay: '01098688815',
-    axis: '01098688815'
-  },
-  minDeposit: 400,
-  minWithdraw: 400,
-  maintenanceMode: false,
-  announcementText: ''
-};
-
 const EMPTY_USER: UserProfile = {
   id: '',
   name: 'لاعب',
@@ -62,14 +69,6 @@ const EMPTY_USER: UserProfile = {
   status: 'active',
   createdAt: new Date().toISOString()
 };
-
-const DEFAULT_CRASH_HISTORY: CrashRoundHistory[] = [
-  { id: 1042, crashPoint: 2.34, timeLabel: '7:41 م' },
-  { id: 1041, crashPoint: 1.18, timeLabel: '7:40 م' },
-  { id: 1040, crashPoint: 5.82, timeLabel: '7:39 م' },
-  { id: 1039, crashPoint: 1.67, timeLabel: '7:38 م' },
-  { id: 1038, crashPoint: 11.45, timeLabel: '7:37 م' }
-];
 
 function createId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -98,38 +97,18 @@ function normalizeRequests(list: PaymentRequest[] | undefined): PaymentRequest[]
 
 function parseRouteFromHash(): AppRoute {
   const hash = window.location.hash.replace(/^#/, '') || '/';
-  const clean = hash.split('?')[0] as AppRoute;
-  return VALID_ROUTES.includes(clean) ? clean : '/';
+  return VALID_ROUTES.includes(hash as AppRoute) ? (hash as AppRoute) : '/';
 }
 
 function readSoundPref(): boolean {
   try {
-    const raw = localStorage.getItem(SOUND_PREF_KEY);
-    if (raw === null) return true;
-    return raw === '1';
+    return localStorage.getItem(SOUND_PREF_KEY) !== '0';
   } catch {
     return true;
   }
 }
 
-interface ServerUserPayload {
-  user?: UserProfile & { balance?: number; favorites?: string[] };
-  paymentRequests?: PaymentRequest[];
-  transactions?: TransactionRecord[];
-  notifications?: NotificationItem[];
-  supportUnreadCount?: number;
-  crashHistory?: CrashRoundHistory[];
-  settings?: PlatformSettings;
-}
-
-interface AuthResponse extends ServerUserPayload {
-  id?: string;
-  password?: string;
-  token?: string;
-  error?: string;
-}
-
-interface AppContextValue {
+export interface AppContextValue {
   route: AppRoute;
   navigate: (to: AppRoute) => void;
   isAuthenticated: boolean;
@@ -192,7 +171,7 @@ interface AppContextValue {
   loginWithIdOrEmail: (identifier: string, password: string) => Promise<boolean>;
   logout: () => void;
   toasts: ToastItem[];
-  pushToast: (title: string, description?: string, tone?: ToastItem['tone']) => void;
+  pushToast: (title: string, description?: string, tone?: ToastItem['tone'], durationMs?: number) => void;
   dismissToast: (id: string) => void;
   copyText: (text: string, label?: string) => Promise<void>;
   formatEGP: (val: number) => string;
@@ -210,10 +189,11 @@ export function formatEGP(val: number): string {
 }
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // Bearer token stays strictly in JS memory (never written to localStorage/sessionStorage)
-  const tokenRef = useRef<string>('');
+  // Active user ID stays strictly in JS memory
+  const activeUserIdRef = useRef<string>('');
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
   const notifsInitializedRef = useRef(false);
+  const refreshTimerRef = useRef<number | null>(null);
 
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [user, setUser] = useState<UserProfile>(EMPTY_USER);
@@ -223,8 +203,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [paymentRequests, setPaymentRequests] = useState<PaymentRequest[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [supportUnreadCount, setSupportUnreadCount] = useState(0);
-  const [crashHistory, setCrashHistory] = useState<CrashRoundHistory[]>(DEFAULT_CRASH_HISTORY);
-  const [settings, setSettings] = useState<PlatformSettings>(DEFAULT_SETTINGS);
+  const [crashHistory, setCrashHistory] = useState<CrashRoundHistory[]>(INITIAL_CRASH_HISTORY);
+  const [settings, setSettings] = useState<PlatformSettings>(DEFAULT_PLATFORM_SETTINGS);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(readSoundPref);
   const [route, setRoute] = useState<AppRoute>(() => parseRouteFromHash());
   const [activeMiniGame, setActiveMiniGame] = useState<GameItem | null>(null);
@@ -276,127 +256,60 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
-  const applyServerPayload = useCallback(
-    (data: ServerUserPayload, opts?: { notifyNew?: boolean; resetSeen?: boolean }) => {
-      if (data.user) {
-        const { balance: nextBal, favorites: nextFavs, ...profile } = data.user;
-        setUser((prev) => ({ ...prev, ...profile }));
-        if (typeof nextBal === 'number' && Number.isFinite(nextBal)) {
-          setBalance(Math.max(0, nextBal));
+  const applySnapshot = useCallback(
+    (snap: FullUserSnapshot, opts?: { notifyNew?: boolean; resetSeen?: boolean }) => {
+      setUser(snap.user);
+      setBalance(Math.max(0, snap.balance));
+      setFavorites(snap.favorites as GameArtworkId[]);
+      setPaymentRequests(normalizeRequests(snap.paymentRequests));
+      setTransactions(snap.transactions);
+      setSupportUnreadCount(Math.max(0, snap.supportUnreadCount));
+      setCrashHistory(snap.crashHistory.length > 0 ? snap.crashHistory : INITIAL_CRASH_HISTORY);
+      setSettings(snap.settings);
+
+      const list = snap.notifications;
+      if (opts?.resetSeen || !notifsInitializedRef.current) {
+        seenNotifIdsRef.current = new Set(list.map((n) => n.id));
+        notifsInitializedRef.current = true;
+      } else if (opts?.notifyNew) {
+        const unseen = list.filter((n) => !n.read && !seenNotifIdsRef.current.has(n.id));
+        if (unseen.length > 0 && soundEnabledRef.current) {
+          sfx.notify();
         }
-        if (Array.isArray(nextFavs)) {
-          setFavorites(nextFavs as GameArtworkId[]);
-        }
-      }
-      if (Array.isArray(data.paymentRequests)) {
-        setPaymentRequests(normalizeRequests(data.paymentRequests));
-      }
-      if (Array.isArray(data.transactions)) {
-        setTransactions(data.transactions);
-      }
-      if (Array.isArray(data.notifications)) {
-        if (opts?.resetSeen || !notifsInitializedRef.current) {
-          seenNotifIdsRef.current = new Set(data.notifications.map((n) => n.id));
-          notifsInitializedRef.current = true;
-        } else if (opts?.notifyNew) {
-          const unseen = data.notifications.filter(
-            (n) => !n.read && !seenNotifIdsRef.current.has(n.id)
-          );
-          if (unseen.length > 0 && soundEnabledRef.current) {
-            sfx.notify();
-          }
-          unseen.slice(0, 3).reverse().forEach((n) => {
-            const tone: ToastItem['tone'] =
-              n.title.includes('تم رفض') || n.title.includes('حظر حسابك')
-                ? 'error'
-                : n.title.includes('تم شحن الرصيد') ||
-                    n.title.includes('تم الإيداع') ||
-                    n.title.includes('تم إيداع') ||
-                    n.title.includes('تم قبول') ||
-                    n.title.includes('تم شحن') ||
-                    n.title.includes('تم فك الحظر')
-                  ? 'success'
-                  : 'info';
-            pushToast(n.title, n.body, tone, 6000);
-          });
-          data.notifications.forEach((n) => seenNotifIdsRef.current.add(n.id));
-        } else {
-          data.notifications.forEach((n) => seenNotifIdsRef.current.add(n.id));
-        }
-        setNotifications(data.notifications);
-      }
-      if (typeof data.supportUnreadCount === 'number' && Number.isFinite(data.supportUnreadCount)) {
-        setSupportUnreadCount(Math.max(0, data.supportUnreadCount));
-      }
-      if (Array.isArray(data.crashHistory) && data.crashHistory.length > 0) {
-        setCrashHistory(data.crashHistory);
-      }
-      if (data.settings) {
-        setSettings({
-          ...DEFAULT_SETTINGS,
-          ...data.settings,
-          walletNumbers: {
-            ...DEFAULT_SETTINGS.walletNumbers,
-            ...(data.settings.walletNumbers ?? {})
-          }
+        unseen.slice(0, 3).reverse().forEach((n) => {
+          const tone: ToastItem['tone'] =
+            n.title.includes('تم رفض') || n.title.includes('حظر حسابك')
+              ? 'error'
+              : n.title.includes('تم شحن الرصيد') ||
+                  n.title.includes('تم الإيداع') ||
+                  n.title.includes('تم إيداع') ||
+                  n.title.includes('تم قبول') ||
+                  n.title.includes('تم شحن') ||
+                  n.title.includes('تم فك الحظر')
+                ? 'success'
+                : 'info';
+          pushToast(n.title, n.body, tone, 6000);
         });
+        list.forEach((n) => seenNotifIdsRef.current.add(n.id));
+      } else {
+        list.forEach((n) => seenNotifIdsRef.current.add(n.id));
       }
+      setNotifications(list);
     },
     [pushToast]
   );
 
-  const apiFetch = useCallback(
-    async <T,>(path: string, init: RequestInit = {}, includeAuth = true): Promise<{
-      ok: boolean;
-      status: number;
-      data: T;
-    }> => {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        ...(init.headers as Record<string, string> | undefined)
-      };
-      if (includeAuth && tokenRef.current) {
-        headers.Authorization = `Bearer ${tokenRef.current}`;
-      }
-      const res = await fetch(path, { ...init, headers });
-      let data = {} as T;
-      try {
-        data = (await res.json()) as T;
-      } catch {
-        data = {} as T;
-      }
-      return { ok: res.ok, status: res.status, data };
-    },
-    []
-  );
-
-  // Fetch public settings (wallet numbers, min deposit/withdraw, maintenance banner) on boot
+  // Real-time Firebase settings listener (wallet numbers, min deposit/withdraw, announcement, maintenance)
   useEffect(() => {
-    let active = true;
-    fetch('/api/public/settings')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json: { settings?: PlatformSettings } | null) => {
-        if (!active || !json?.settings) return;
-        setSettings({
-          ...DEFAULT_SETTINGS,
-          ...json.settings,
-          walletNumbers: {
-            ...DEFAULT_SETTINGS.walletNumbers,
-            ...(json.settings.walletNumbers ?? {})
-          }
-        });
-      })
-      .catch(() => {
-        // Keep fallback defaults if offline
-      });
-    return () => {
-      active = false;
-    };
+    const unsub = subscribeSettingsRtdb((nextSettings) => {
+      setSettings(nextSettings);
+    });
+    return () => unsub();
   }, []);
 
   const forceLogout = useCallback(
     (message?: string) => {
-      tokenRef.current = '';
+      activeUserIdRef.current = '';
       seenNotifIdsRef.current.clear();
       notifsInitializedRef.current = false;
       setIsAuthenticated(false);
@@ -415,46 +328,71 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const refreshAccount = useCallback(async () => {
-    if (!tokenRef.current) {
-      // Still refresh public settings
+    const uid = activeUserIdRef.current;
+    if (!uid) {
       try {
-        const res = await apiFetch<{ settings?: PlatformSettings }>(
-          '/api/public/settings',
-          { method: 'GET' },
-          false
-        );
-        if (res.ok && res.data.settings) {
-          applyServerPayload({ settings: res.data.settings });
-        }
+        const nextSettings = await getSettingsRtdb();
+        setSettings(nextSettings);
       } catch {
-        // Ignore network hiccup
+        // Ignore transient network hiccup
       }
       return;
     }
     try {
-      const res = await apiFetch<ServerUserPayload & { error?: string }>('/api/me', {
-        method: 'GET'
-      });
-      if (res.ok) {
-        applyServerPayload(res.data, { notifyNew: true });
-      } else if (res.status === 401) {
-        forceLogout(res.data.error || 'انتهت الجلسة، يرجى تسجيل الدخول مجدداً');
+      const snap = await loadFullUserSnapshot(uid);
+      if (!snap) {
+        forceLogout('تم حذف الحساب أو لم يعد متاحاً');
+        return;
       }
+      applySnapshot(snap, { notifyNew: true });
     } catch {
-      // Ignore transient network error
+      // Ignore transient network hiccup
     }
-  }, [apiFetch, applyServerPayload, forceLogout]);
+  }, [applySnapshot, forceLogout]);
 
-  // Live sync every 2s while authenticated (5s for public settings) so admin wallet numbers, charges, notifications, and ban/unban update automatically
+  // Real-time Firebase live sync for the signed-in account
   useEffect(() => {
-    const intervalMs = isAuthenticated && tokenRef.current ? 2000 : 5000;
-    const id = window.setInterval(() => {
-      if (!document.hidden) {
-        void refreshAccount();
+    if (!isAuthenticated || !activeUserIdRef.current) return;
+    const uid = activeUserIdRef.current;
+    const scheduleRefresh = () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
       }
-    }, intervalMs);
-    return () => window.clearInterval(id);
+      refreshTimerRef.current = window.setTimeout(() => {
+        void refreshAccount();
+      }, 150);
+    };
+    const unsub = subscribeUserLiveRtdb(uid, scheduleRefresh);
+    return () => {
+      unsub();
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+    };
   }, [isAuthenticated, refreshAccount]);
+
+  const apiAuthFetch = useCallback(
+    async <T,>(path: string, init: RequestInit = {}): Promise<{
+      ok: boolean;
+      status: number;
+      data: T;
+    }> => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(init.headers as Record<string, string> | undefined)
+      };
+      const res = await fetch(path, { ...init, headers });
+      let data = {} as T;
+      try {
+        data = (await res.json()) as T;
+      } catch {
+        data = {} as T;
+      }
+      return { ok: res.ok, status: res.status, data };
+    },
+    []
+  );
 
   const copyText = useCallback(
     async (text: string, label = 'النسخ') => {
@@ -478,16 +416,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const exists = prev.includes(id);
         const next = exists ? prev.filter((item) => item !== id) : [...prev, id];
         pushToast(exists ? 'أُزيلت من المفضلة' : 'أُضيفت للمفضلة', undefined, 'info');
-        if (tokenRef.current) {
-          void apiFetch('/api/me/favorites', {
-            method: 'POST',
-            body: JSON.stringify({ favorites: next })
-          }).catch(() => undefined);
+        if (activeUserIdRef.current) {
+          void saveFavoritesRtdb(activeUserIdRef.current, next).catch(() => undefined);
         }
         return next;
       });
     },
-    [apiFetch, pushToast]
+    [pushToast]
   );
 
   const adjustBalance = useCallback(
@@ -513,100 +448,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
       }
 
-      if (!tokenRef.current) return;
+      const uid = activeUserIdRef.current;
+      if (!uid) return;
 
-      const endpoint = cleanDelta < 0 ? '/api/game/bet' : '/api/game/win';
-      const body = JSON.stringify({
-        amount: Math.abs(cleanDelta),
-        title: tx?.title || (cleanDelta < 0 ? 'رهان' : 'فوز'),
-        game: tx?.game
-      });
-
-      void apiFetch<{ balance?: number; error?: string }>(endpoint, {
-        method: 'POST',
-        body
-      })
+      void adjustBalanceGameRtdb(
+        uid,
+        cleanDelta,
+        tx ?? {
+          type: cleanDelta < 0 ? 'bet' : 'win',
+          title: cleanDelta < 0 ? 'رهان' : 'فوز',
+          amount: Math.abs(cleanDelta),
+          status: 'completed'
+        }
+      )
         .then((res) => {
-          if (res.ok && typeof res.data.balance === 'number') {
-            setBalance(res.data.balance);
-          } else if (res.status === 401) {
-            forceLogout(res.data.error);
-          } else if (!res.ok) {
-            pushToast(res.data.error || 'تعذر تحديث الرصيد', undefined, 'error', 5000);
-            void refreshAccount();
-          }
+          setBalance(res.balance);
         })
-        .catch(() => {
+        .catch((err) => {
+          pushToast(err instanceof Error ? err.message : 'تعذر تحديث الرصيد', undefined, 'error', 5000);
           void refreshAccount();
         });
     },
-    [apiFetch, forceLogout, pushToast, refreshAccount]
+    [pushToast, refreshAccount]
   );
 
-  const recordCrashRound = useCallback(
-    (round: Omit<CrashRoundHistory, 'id' | 'timeLabel'>) => {
-      setCrashHistory((prev) => {
-        const nextId = (prev[0]?.id ?? 1042) + 1;
-        const entry: CrashRoundHistory = {
-          ...round,
-          id: nextId,
-          timeLabel: new Date().toLocaleTimeString('ar-EG', {
-            hour: 'numeric',
-            minute: '2-digit'
-          })
-        };
-        return [entry, ...prev].slice(0, 25);
-      });
-
-      if (!tokenRef.current) return;
-      void apiFetch<{ crashHistory?: CrashRoundHistory[] }>('/api/me/crash-history', {
-        method: 'POST',
-        body: JSON.stringify(round)
-      })
-        .then((res) => {
-          if (res.ok && Array.isArray(res.data.crashHistory)) {
-            setCrashHistory(res.data.crashHistory);
-          }
+  const recordCrashRound = useCallback((round: Omit<CrashRoundHistory, 'id' | 'timeLabel'>) => {
+    setCrashHistory((prev) => {
+      const nextId = (prev[0]?.id ?? 1042) + 1;
+      const entry: CrashRoundHistory = {
+        ...round,
+        id: nextId,
+        timeLabel: new Date().toLocaleTimeString('ar-EG', {
+          hour: 'numeric',
+          minute: '2-digit'
         })
-        .catch(() => undefined);
-    },
-    [apiFetch]
-  );
+      };
+      const updated = [entry, ...prev].slice(0, 25);
+      void saveCrashHistoryRtdb(updated).catch(() => undefined);
+      return updated;
+    });
+  }, []);
 
   const submitDeposit = useCallback(
     async (
       methodId: PaymentMethodId,
-      _methodName: string,
+      methodName: string,
       amount: number,
       walletRef: string,
       receiptDataUrl?: string
     ): Promise<boolean> => {
-      if (!tokenRef.current) {
+      const uid = activeUserIdRef.current;
+      if (!uid) {
         pushToast('يرجى تسجيل الدخول أولاً', undefined, 'error');
         return false;
       }
       try {
-        const res = await apiFetch<ServerUserPayload & { error?: string }>(
-          '/api/payments/deposit',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              methodId,
-              amount,
-              walletRef,
-              receiptDataUrl: receiptDataUrl || undefined
-            })
-          }
-        );
-        if (!res.ok) {
-          if (res.status === 401) {
-            forceLogout(res.data.error);
-          } else {
-            pushToast(res.data.error || 'تعذر إرسال طلب الإيداع', undefined, 'error', 5000);
-          }
-          return false;
-        }
-        applyServerPayload(res.data, { notifyNew: false });
+        await submitDepositRtdb(uid, methodId, methodName, amount, walletRef, receiptDataUrl);
+        await refreshAccount();
         pushToast(
           'قيد المراجعة — طلب إيداع',
           'بانتظار موافقة الإدارة، وسيصلك إشعار «تم شحن الرصيد» بمجرد قبول الطلب.',
@@ -614,46 +512,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           5000
         );
         return true;
-      } catch {
-        pushToast('تعذر الاتصال بالخادم، حاول مجدداً', undefined, 'error');
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : 'تعذر إرسال طلب الإيداع', undefined, 'error', 5000);
         return false;
       }
     },
-    [apiFetch, applyServerPayload, forceLogout, pushToast]
+    [pushToast, refreshAccount]
   );
 
   const submitWithdraw = useCallback(
     async (
       methodId: PaymentMethodId,
-      _methodName: string,
+      methodName: string,
       amount: number,
       walletRef: string
     ): Promise<boolean> => {
-      if (!tokenRef.current) {
+      const uid = activeUserIdRef.current;
+      if (!uid) {
         pushToast('يرجى تسجيل الدخول أولاً', undefined, 'error');
         return false;
       }
       try {
-        const res = await apiFetch<ServerUserPayload & { error?: string }>(
-          '/api/payments/withdraw',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              methodId,
-              amount,
-              walletRef
-            })
-          }
-        );
-        if (!res.ok) {
-          if (res.status === 401) {
-            forceLogout(res.data.error);
-          } else {
-            pushToast(res.data.error || 'تعذر إرسال طلب السحب', undefined, 'error', 5000);
-          }
-          return false;
-        }
-        applyServerPayload(res.data, { notifyNew: false });
+        await submitWithdrawRtdb(uid, methodId, methodName, amount, walletRef);
+        await refreshAccount();
         pushToast(
           'قيد المراجعة — طلب سحب',
           'بانتظار موافقة الإدارة من لوحة التحكم، وعند الرفض يُرجع الرصيد تلقائياً.',
@@ -661,37 +542,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           5000
         );
         return true;
-      } catch {
-        pushToast('تعذر الاتصال بالخادم، حاول مجدداً', undefined, 'error');
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : 'تعذر إرسال طلب السحب', undefined, 'error', 5000);
         return false;
       }
     },
-    [apiFetch, applyServerPayload, forceLogout, pushToast]
+    [pushToast, refreshAccount]
   );
 
   const markAllNotificationsRead = useCallback(() => {
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
     pushToast('تم تعليم جميع الإشعارات كمقروءة', undefined, 'success');
-    if (tokenRef.current) {
-      void apiFetch('/api/me/notifications/read', {
-        method: 'POST',
-        body: JSON.stringify({})
-      }).catch(() => undefined);
+    if (activeUserIdRef.current) {
+      void markAllNotificationsReadRtdb(activeUserIdRef.current).catch(() => undefined);
     }
-  }, [apiFetch, pushToast]);
+  }, [pushToast]);
 
-  const markNotificationRead = useCallback(
-    (id: string) => {
-      setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
-      if (tokenRef.current) {
-        void apiFetch('/api/me/notifications/read', {
-          method: 'POST',
-          body: JSON.stringify({ id })
-        }).catch(() => undefined);
-      }
-    },
-    [apiFetch]
-  );
+  const markNotificationRead = useCallback((id: string) => {
+    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+    if (activeUserIdRef.current) {
+      void markNotificationReadRtdb(activeUserIdRef.current, id).catch(() => undefined);
+    }
+  }, []);
 
   const updateProfile = useCallback(
     (
@@ -703,46 +575,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       >
     ) => {
       setUser((prev) => ({ ...prev, ...patch }));
-      if (!tokenRef.current) return;
-      void apiFetch<{ user?: UserProfile; error?: string }>('/api/me/profile', {
-        method: 'PATCH',
-        body: JSON.stringify(patch)
-      })
-        .then((res) => {
-          if (res.ok && res.data.user) {
-            setUser((prev) => ({ ...prev, ...res.data.user }));
-            pushToast('تم تحديث الملف الشخصي', undefined, 'success');
-          } else {
-            pushToast(res.data.error || 'تعذر حفظ التعديلات', undefined, 'error');
-          }
+      const uid = activeUserIdRef.current;
+      if (!uid) return;
+      void updateProfileRtdb(uid, patch)
+        .then(() => {
+          pushToast('تم تحديث الملف الشخصي', undefined, 'success');
         })
         .catch(() => {
-          pushToast('تعذر الاتصال بالخادم', undefined, 'error');
+          pushToast('تعذر حفظ التعديلات', undefined, 'error');
         });
     },
-    [apiFetch, pushToast]
+    [pushToast]
   );
 
   const updatePassword = useCallback(
     (nextPassword: string) => {
-      if (!tokenRef.current) return;
-      void apiFetch<{ ok?: boolean; error?: string }>('/api/me/password', {
-        method: 'PATCH',
-        body: JSON.stringify({ password: nextPassword })
-      })
-        .then((res) => {
-          if (res.ok) {
-            pushToast('تم تحديث كلمة المرور', undefined, 'success');
-            void refreshAccount();
-          } else {
-            pushToast(res.data.error || 'تعذر تحديث كلمة المرور', undefined, 'error');
-          }
+      const uid = activeUserIdRef.current;
+      if (!uid) return;
+      void updatePasswordRtdb(uid, nextPassword)
+        .then(() => {
+          pushToast('تم تحديث كلمة المرور', undefined, 'success');
         })
         .catch(() => {
-          pushToast('تعذر الاتصال بالخادم', undefined, 'error');
+          pushToast('تعذر تحديث كلمة المرور', undefined, 'error');
         });
     },
-    [apiFetch, pushToast, refreshAccount]
+    [pushToast]
   );
 
   const registerOneClick = useCallback(
@@ -751,33 +609,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       promoCode?: string
     ): Promise<{ id: string; password: string } | null> => {
       try {
-        const res = await apiFetch<AuthResponse>(
-          '/api/auth/register-oneclick',
-          {
-            method: 'POST',
-            body: JSON.stringify({ currency, promoCode })
-          },
-          false
-        );
-        if (!res.ok || !res.data.token || !res.data.id || !res.data.password) {
-          const fallback =
-            res.status === 404 || res.status === 405
-              ? 'الخادم الخلفي غير متصل على هذا الرابط (استضافة ثابتة بدون Node.js) — افتح رابط النشر الكامل للمنصة'
-              : 'تعذر إنشاء الحساب، حاول مجدداً';
-          pushToast(res.data.error || fallback, undefined, 'error', 5500);
-          return null;
-        }
-        tokenRef.current = res.data.token;
-        applyServerPayload(res.data, { resetSeen: true });
-        // Keep isAuthenticated=false until user closes/continues from the credentials bottom sheet
+        const res = await registerOneClickRtdb(currency, promoCode);
+        activeUserIdRef.current = res.id;
+        applySnapshot(res.snapshot, { resetSeen: true });
+        // Keep isAuthenticated=false until user closes/continues from credentials sheet
         setIsAuthenticated(false);
-        return { id: res.data.id, password: res.data.password };
-      } catch {
-        pushToast('تعذر الاتصال بالخادم، حاول مجدداً', undefined, 'error');
+        return { id: res.id, password: res.password };
+      } catch (err) {
+        pushToast(
+          err instanceof Error ? err.message : 'تعذر إنشاء الحساب، حاول مجدداً',
+          undefined,
+          'error',
+          5000
+        );
         return null;
       }
     },
-    [apiFetch, applyServerPayload, pushToast]
+    [applySnapshot, pushToast]
   );
 
   const registerEmail = useCallback(
@@ -786,36 +634,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       password: string
     ): Promise<{ id: string; password: string } | null> => {
       try {
-        const res = await apiFetch<AuthResponse>(
-          '/api/auth/register-email',
-          {
-            method: 'POST',
-            body: JSON.stringify({ email, password })
-          },
-          false
-        );
-        if (!res.ok || !res.data.token || !res.data.id || !res.data.password) {
-          const fallback =
-            res.status === 404 || res.status === 405
-              ? 'الخادم الخلفي غير متصل على هذا الرابط (استضافة ثابتة بدون Node.js) — افتح رابط النشر الكامل للمنصة'
-              : 'تعذر إنشاء الحساب';
-          pushToast(res.data.error || fallback, undefined, 'error', 5500);
-          return null;
-        }
-        tokenRef.current = res.data.token;
-        applyServerPayload(res.data, { resetSeen: true });
+        const res = await registerEmailRtdb(email, password);
+        activeUserIdRef.current = res.id;
+        applySnapshot(res.snapshot, { resetSeen: true });
         setIsAuthenticated(false);
-        return { id: res.data.id, password: res.data.password };
-      } catch {
-        pushToast('تعذر الاتصال بالخادم، حاول مجدداً', undefined, 'error');
+        return { id: res.id, password: res.password };
+      } catch (err) {
+        pushToast(
+          err instanceof Error ? err.message : 'تعذر إنشاء الحساب، حاول مجدداً',
+          undefined,
+          'error',
+          5000
+        );
         return null;
       }
     },
-    [apiFetch, applyServerPayload, pushToast]
+    [applySnapshot, pushToast]
   );
 
   const completeAuth = useCallback(() => {
-    if (!tokenRef.current) {
+    if (!activeUserIdRef.current) {
       navigate('/auth');
       return;
     }
@@ -830,38 +668,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return false;
       }
       try {
-        const res = await apiFetch<AuthResponse>(
-          '/api/auth/login',
-          {
-            method: 'POST',
-            body: JSON.stringify({ identifier: identifier.trim(), password })
-          },
-          false
-        );
-        if (!res.ok || !res.data.token) {
-          const fallback =
-            res.status === 404 || res.status === 405
-              ? 'الخادم الخلفي غير متصل على هذا الرابط (استضافة ثابتة بدون Node.js) — افتح رابط النشر الكامل للمنصة'
-              : 'المعرّف أو كلمة المرور غير صحيحة';
-          pushToast(res.data.error || fallback, undefined, 'error', 5500);
-          return false;
-        }
-        tokenRef.current = res.data.token;
-        applyServerPayload(res.data, { resetSeen: true });
+        const res = await loginRtdb(identifier, password);
+        activeUserIdRef.current = res.userId;
+        applySnapshot(res.snapshot, { resetSeen: true });
         setIsAuthenticated(true);
         pushToast('تم تسجيل الدخول بنجاح', undefined, 'success');
         navigate('/');
         return true;
-      } catch {
-        pushToast('تعذر الاتصال بالخادم، حاول مجدداً', undefined, 'error');
+      } catch (err) {
+        pushToast(
+          err instanceof Error ? err.message : 'المعرّف أو كلمة المرور غير صحيحة',
+          undefined,
+          'error',
+          5000
+        );
         return false;
       }
     },
-    [apiFetch, applyServerPayload, navigate, pushToast]
+    [applySnapshot, navigate, pushToast]
   );
 
   const logout = useCallback(() => {
-    tokenRef.current = '';
+    activeUserIdRef.current = '';
     seenNotifIdsRef.current.clear();
     notifsInitializedRef.current = false;
     setIsAuthenticated(false);
@@ -916,7 +744,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       adjustBalance,
       recordCrashRound,
       refreshAccount,
-      apiAuthFetch: apiFetch,
+      apiAuthFetch,
       submitDeposit,
       submitWithdraw,
       markAllNotificationsRead,
@@ -956,7 +784,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       adjustBalance,
       recordCrashRound,
       refreshAccount,
-      apiFetch,
+      apiAuthFetch,
       submitDeposit,
       submitWithdraw,
       markAllNotificationsRead,

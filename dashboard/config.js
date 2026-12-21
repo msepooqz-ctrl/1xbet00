@@ -1,6 +1,6 @@
-// إعداد رابط الخادم للوحة التحكم.
-// عند رفع المجلد مع نفس استضافة المنصة يترك فارغاً ليستخدم نفس النطاق تلقائياً.
-// عند رفعه على نطاق منفصل ضع رابط المنصة هنا (مع إضافته في متغير DASHBOARD_ORIGIN على الخادم).
+// إعداد رابط قاعدة بيانات Firebase Realtime Database للوحة التحكم.
+// يعمل مباشرة مع نفس قاعدة البيانات المربوطة بالمنصة سواء على Vercel أو AI Studio.
 window.XBET_DASHBOARD_CONFIG = {
+  FIREBASE_DB_URL: 'https://mrwan-dd795-default-rtdb.firebaseio.com',
   API_BASE: ''
 };
