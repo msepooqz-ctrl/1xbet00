@@ -16,7 +16,7 @@ import { SupportPage } from './pages/SupportPage';
 import { SettingsPage } from './pages/SettingsPage';
 
 const AppRouter: React.FC = () => {
-  const { route, navigate, isAuthenticated, user, settings } = useApp();
+  const { route, navigate, isAuthenticated, isRestoringSession, user, settings } = useApp();
   const [bootPhase, setBootPhase] = useState<'verifying' | 'loading' | 'done'>('verifying');
   const [gameLoading, setGameLoading] = useState(false);
   const prevRouteRef = useRef(route);
@@ -49,7 +49,7 @@ const AppRouter: React.FC = () => {
     return <LoadingScreen verifying />;
   }
 
-  if (bootPhase === 'loading') {
+  if (bootPhase === 'loading' || isRestoringSession) {
     return <LoadingScreen />;
   }
 

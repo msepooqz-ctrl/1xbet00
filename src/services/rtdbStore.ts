@@ -2,11 +2,19 @@ import {
   get,
   onValue,
   ref,
+  remove,
   set,
   update,
   Unsubscribe
 } from 'firebase/database';
-import { hashPasswordClient, rtdb, verifyPasswordClient } from './firebase';
+import {
+  hashPasswordClient,
+  needsPasswordRehash,
+  randomTokenHex,
+  rtdb,
+  sha256Hex,
+  verifyPasswordClient
+} from './firebase';
 import {
   CrashRoundHistory,
   NotificationItem,
@@ -438,10 +446,48 @@ export async function loginRtdb(
     throw new Error('المعرّف أو كلمة المرور غير صحيحة');
   }
 
-  await update(ref(rtdb, `users/${matched.id}`), { lastLoginAt: nowIso() });
+  const patch: Record<string, unknown> = { lastLoginAt: nowIso() };
+  if (needsPasswordRehash(matched.passwordHash)) {
+    patch.passwordHash = await hashPasswordClient(password);
+  }
+  await update(ref(rtdb, `users/${matched.id}`), patch);
   const snapshot = await loadFullUserSnapshot(matched.id);
   if (!snapshot) throw new Error('تعذر تحميل بيانات الحساب');
   return { userId: matched.id, snapshot };
+}
+
+const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+export async function createUserSessionRtdb(userId: string): Promise<string> {
+  const token = randomTokenHex(32);
+  const tokenHash = await sha256Hex(token);
+  const now = Date.now();
+  await set(ref(rtdb, `userSessions/${tokenHash}`), {
+    userId,
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + SESSION_TTL_MS).toISOString()
+  });
+  return token;
+}
+
+export async function resolveUserSessionRtdb(token: string): Promise<string | null> {
+  if (!token || !/^[a-f0-9]{64}$/.test(token)) return null;
+  const tokenHash = await sha256Hex(token);
+  const snap = await get(ref(rtdb, `userSessions/${tokenHash}`));
+  if (!snap.exists()) return null;
+  const data = snap.val() as { userId?: string; expiresAt?: string };
+  if (!data?.userId) return null;
+  if (data.expiresAt && new Date(data.expiresAt).getTime() < Date.now()) {
+    await remove(ref(rtdb, `userSessions/${tokenHash}`)).catch(() => undefined);
+    return null;
+  }
+  return String(data.userId);
+}
+
+export async function revokeUserSessionRtdb(token: string): Promise<void> {
+  if (!token || !/^[a-f0-9]{64}$/.test(token)) return;
+  const tokenHash = await sha256Hex(token);
+  await remove(ref(rtdb, `userSessions/${tokenHash}`)).catch(() => undefined);
 }
 
 export async function updateProfileRtdb(userId: string, patch: Partial<UserProfile>): Promise<void> {

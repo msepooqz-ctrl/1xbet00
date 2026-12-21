@@ -150,23 +150,51 @@
     return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
   }
 
+  const PBKDF2_ITER = 100000;
+
+  async function pbkdf2Hex(pass, salt, iterations) {
+    const enc = new TextEncoder();
+    const keyMat = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: enc.encode(salt), iterations: iterations, hash: 'SHA-256' },
+      keyMat,
+      256
+    );
+    return Array.from(new Uint8Array(bits)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function constTimeEq(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    return diff === 0;
+  }
+
   async function hashPass(pass) {
     const bytes = new Uint8Array(16);
     crypto.getRandomValues(bytes);
     const salt = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
-    const digest = await sha256Hex(salt + ':' + pass);
-    return 'sha256$' + salt + '$' + digest;
+    const digest = await pbkdf2Hex(pass, salt, PBKDF2_ITER);
+    return 'pbkdf2$' + PBKDF2_ITER + '$' + salt + '$' + digest;
   }
 
   async function verifyPass(pass, stored) {
-    if (!pass || !stored || !stored.startsWith('sha256$')) return false;
-    const parts = stored.split('$');
-    if (parts.length !== 3) return false;
-    const actual = await sha256Hex(parts[1] + ':' + pass);
-    if (actual.length !== parts[2].length) return false;
-    let diff = 0;
-    for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ parts[2].charCodeAt(i);
-    return diff === 0;
+    if (!pass || !stored) return false;
+    if (stored.startsWith('pbkdf2$')) {
+      const parts = stored.split('$');
+      if (parts.length !== 4) return false;
+      const iter = Number(parts[1]);
+      if (!Number.isFinite(iter) || iter < 10000 || iter > 1000000) return false;
+      const actual = await pbkdf2Hex(pass, parts[2], iter);
+      return constTimeEq(actual, parts[3]);
+    }
+    if (stored.startsWith('sha256$')) {
+      const parts = stored.split('$');
+      if (parts.length !== 3) return false;
+      const actual = await sha256Hex(parts[1] + ':' + pass);
+      return constTimeEq(actual, parts[2]);
+    }
+    return false;
   }
 
   async function fbReq(path, method, body) {
@@ -279,6 +307,10 @@
       }
       const ok = await verifyPass(pass, cfg.passwordHash);
       if (!ok) throw new Error('كلمة مرور الإدارة غير صحيحة');
+      if (!cfg.passwordHash.startsWith('pbkdf2$')) {
+        const upgraded = await hashPass(pass);
+        await fbReq('/adminConfig', 'PUT', { passwordHash: upgraded, updatedAt: nowIso() }).catch(() => undefined);
+      }
       return { token: makeId('adm') };
     }
 

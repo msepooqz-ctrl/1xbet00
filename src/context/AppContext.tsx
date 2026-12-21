@@ -26,6 +26,7 @@ import {
   FullUserSnapshot,
   INITIAL_CRASH_HISTORY,
   adjustBalanceGameRtdb,
+  createUserSessionRtdb,
   getSettingsRtdb,
   loadFullUserSnapshot,
   loginRtdb,
@@ -33,6 +34,8 @@ import {
   markNotificationReadRtdb,
   registerEmailRtdb,
   registerOneClickRtdb,
+  resolveUserSessionRtdb,
+  revokeUserSessionRtdb,
   saveCrashHistoryRtdb,
   saveFavoritesRtdb,
   submitDepositRtdb,
@@ -44,6 +47,24 @@ import {
 } from '../services/rtdbStore';
 
 const SOUND_PREF_KEY = 'xbet_sound_pref_v1';
+const DEVICE_SESSION_KEY = 'xbet_device_session_v1';
+
+function readDeviceSession(): string {
+  try {
+    return localStorage.getItem(DEVICE_SESSION_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function writeDeviceSession(token: string): void {
+  try {
+    if (token) localStorage.setItem(DEVICE_SESSION_KEY, token);
+    else localStorage.removeItem(DEVICE_SESSION_KEY);
+  } catch {
+    // Ignore storage error
+  }
+}
 
 const VALID_ROUTES: AppRoute[] = [
   '/',
@@ -112,6 +133,7 @@ export interface AppContextValue {
   route: AppRoute;
   navigate: (to: AppRoute) => void;
   isAuthenticated: boolean;
+  isRestoringSession: boolean;
   user: UserProfile;
   balance: number;
   favorites: GameArtworkId[];
@@ -191,11 +213,13 @@ export function formatEGP(val: number): string {
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // Active user ID stays strictly in JS memory
   const activeUserIdRef = useRef<string>('');
+  const deviceSessionRef = useRef<string>('');
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
   const notifsInitializedRef = useRef(false);
   const refreshTimerRef = useRef<number | null>(null);
 
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [isRestoringSession, setIsRestoringSession] = useState<boolean>(() => Boolean(readDeviceSession()));
   const [user, setUser] = useState<UserProfile>(EMPTY_USER);
   const [balance, setBalance] = useState(0);
   const [favorites, setFavorites] = useState<GameArtworkId[]>(['apple', 'crash']);
@@ -307,8 +331,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => unsub();
   }, []);
 
+  // Automatically restore signed-in player account on app reopen
+  useEffect(() => {
+    let cancelled = false;
+    const savedToken = readDeviceSession();
+    if (!savedToken) {
+      setIsRestoringSession(false);
+      return;
+    }
+    (async () => {
+      try {
+        const uid = await resolveUserSessionRtdb(savedToken);
+        if (cancelled) return;
+        if (!uid) {
+          writeDeviceSession('');
+          setIsRestoringSession(false);
+          return;
+        }
+        const snap = await loadFullUserSnapshot(uid);
+        if (cancelled) return;
+        if (!snap) {
+          void revokeUserSessionRtdb(savedToken);
+          writeDeviceSession('');
+          setIsRestoringSession(false);
+          return;
+        }
+        deviceSessionRef.current = savedToken;
+        activeUserIdRef.current = uid;
+        applySnapshot(snap, { resetSeen: true });
+        setIsAuthenticated(true);
+      } catch {
+        // Keep token for next online load if transient network error
+      } finally {
+        if (!cancelled) setIsRestoringSession(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applySnapshot]);
+
   const forceLogout = useCallback(
     (message?: string) => {
+      const oldToken = deviceSessionRef.current || readDeviceSession();
+      deviceSessionRef.current = '';
+      writeDeviceSession('');
+      if (oldToken) {
+        void revokeUserSessionRtdb(oldToken);
+      }
       activeUserIdRef.current = '';
       seenNotifIdsRef.current.clear();
       notifsInitializedRef.current = false;
@@ -612,6 +682,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const res = await registerOneClickRtdb(currency, promoCode);
         activeUserIdRef.current = res.id;
         applySnapshot(res.snapshot, { resetSeen: true });
+        void createUserSessionRtdb(res.id)
+          .then((tok) => {
+            deviceSessionRef.current = tok;
+            writeDeviceSession(tok);
+          })
+          .catch(() => undefined);
         // Keep isAuthenticated=false until user closes/continues from credentials sheet
         setIsAuthenticated(false);
         return { id: res.id, password: res.password };
@@ -637,6 +713,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const res = await registerEmailRtdb(email, password);
         activeUserIdRef.current = res.id;
         applySnapshot(res.snapshot, { resetSeen: true });
+        void createUserSessionRtdb(res.id)
+          .then((tok) => {
+            deviceSessionRef.current = tok;
+            writeDeviceSession(tok);
+          })
+          .catch(() => undefined);
         setIsAuthenticated(false);
         return { id: res.id, password: res.password };
       } catch (err) {
@@ -653,9 +735,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const completeAuth = useCallback(() => {
-    if (!activeUserIdRef.current) {
+    const uid = activeUserIdRef.current;
+    if (!uid) {
       navigate('/auth');
       return;
+    }
+    if (!deviceSessionRef.current) {
+      void createUserSessionRtdb(uid)
+        .then((tok) => {
+          deviceSessionRef.current = tok;
+          writeDeviceSession(tok);
+        })
+        .catch(() => undefined);
     }
     setIsAuthenticated(true);
     navigate('/');
@@ -671,6 +762,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const res = await loginRtdb(identifier, password);
         activeUserIdRef.current = res.userId;
         applySnapshot(res.snapshot, { resetSeen: true });
+        void createUserSessionRtdb(res.userId)
+          .then((tok) => {
+            deviceSessionRef.current = tok;
+            writeDeviceSession(tok);
+          })
+          .catch(() => undefined);
         setIsAuthenticated(true);
         pushToast('تم تسجيل الدخول بنجاح', undefined, 'success');
         navigate('/');
@@ -689,6 +786,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const logout = useCallback(() => {
+    const oldToken = deviceSessionRef.current || readDeviceSession();
+    deviceSessionRef.current = '';
+    writeDeviceSession('');
+    if (oldToken) {
+      void revokeUserSessionRtdb(oldToken);
+    }
     activeUserIdRef.current = '';
     seenNotifIdsRef.current.clear();
     notifsInitializedRef.current = false;
@@ -725,6 +828,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       route,
       navigate,
       isAuthenticated,
+      isRestoringSession,
       user,
       balance,
       favorites,
@@ -766,6 +870,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       route,
       navigate,
       isAuthenticated,
+      isRestoringSession,
       user,
       balance,
       favorites,
