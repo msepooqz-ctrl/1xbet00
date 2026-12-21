@@ -657,49 +657,54 @@ async function startServer() {
 
   // ---------- User Authentication ----------
   app.post('/api/auth/register-oneclick', authLimiter, (req, res) => {
-    const currencyRaw = cleanStr(req.body?.currency, 10).toUpperCase();
-    const currency = VALID_CURRENCIES.has(currencyRaw) ? currencyRaw : 'EGP';
-    const promoCode = cleanStr(req.body?.promoCode, 40);
+    try {
+      const currencyRaw = cleanStr(req.body?.currency, 10).toUpperCase();
+      const currency = VALID_CURRENCIES.has(currencyRaw) ? currencyRaw : 'EGP';
+      const promoCode = cleanStr(req.body?.promoCode, 40);
 
-    let newId = generateNumericId();
-    while (store.users[newId]) newId = generateNumericId();
-    const password = generatePassword(12);
-    const now = nowIso();
+      let newId = generateNumericId();
+      while (store.users[newId]) newId = generateNumericId();
+      const password = generatePassword(12);
+      const now = nowIso();
 
-    const user: UserRecord = {
-      id: newId,
-      name: 'لاعب',
-      email: `${newId}@xbet.local`,
-      currency,
-      city: 'القاهرة',
-      avatarId: 0,
-      vipLevel: 'VIP 1',
-      passwordHash: hashPassword(password),
-      balance: 0,
-      status: 'active',
-      favorites: ['apple', 'crash'],
-      createdAt: now,
-      lastLoginAt: now,
-      tokenVersion: 1
-    };
+      const user: UserRecord = {
+        id: newId,
+        name: 'لاعب',
+        email: `${newId}@xbet.local`,
+        currency,
+        city: 'القاهرة',
+        avatarId: 0,
+        vipLevel: 'VIP 1',
+        passwordHash: hashPassword(password),
+        balance: 0,
+        status: 'active',
+        favorites: ['apple', 'crash'],
+        createdAt: now,
+        lastLoginAt: now,
+        tokenVersion: 1
+      };
 
-    store.users[newId] = user;
-    store.notifications.unshift({
-      id: makeId('notif'),
-      userId: newId,
-      title: 'مرحباً بك في xBet',
-      body: promoCode
-        ? `تم إنشاء حسابك بنجاح وتفعيل البروموكود. قم بإيداع ${store.settings.minDeposit} ج.م على الأقل لتبدأ اللعب!`
-        : `تم إنشاء حسابك بنجاح برصيد 0 ج.م. قم بإيداع ${store.settings.minDeposit} ج.م على الأقل لتبدأ اللعب!`,
-      timeLabel: nowTimeArabic(),
-      dateGroup: 'اليوم',
-      read: false,
-      type: 'welcome'
-    });
-    saveStore(store);
+      store.users[newId] = user;
+      store.notifications.unshift({
+        id: makeId('notif'),
+        userId: newId,
+        title: 'مرحباً بك في xBet',
+        body: promoCode
+          ? `تم إنشاء حسابك بنجاح وتفعيل البروموكود. قم بإيداع ${store.settings.minDeposit} ج.م على الأقل لتبدأ اللعب!`
+          : `تم إنشاء حسابك بنجاح برصيد 0 ج.م. قم بإيداع ${store.settings.minDeposit} ج.م على الأقل لتبدأ اللعب!`,
+        timeLabel: nowTimeArabic(),
+        dateGroup: 'اليوم',
+        read: false,
+        type: 'welcome'
+      });
+      saveStore(store);
 
-    const token = signToken({ role: 'user', sub: newId, tv: user.tokenVersion }, 12 * 3600);
-    res.status(201).json({ id: newId, password, token, ...getUserPayload(user) });
+      const token = signToken({ role: 'user', sub: newId, tv: user.tokenVersion }, 12 * 3600);
+      res.status(201).json({ id: newId, password, token, ...getUserPayload(user) });
+    } catch (err) {
+      console.error('[auth/register-oneclick]', err instanceof Error ? err.message : 'error');
+      res.status(500).json({ error: 'تعذر حفظ الحساب الجديد على الخادم، حاول مجدداً' });
+    }
   });
 
   app.post('/api/auth/register-email', authLimiter, (req, res) => {
@@ -1937,6 +1942,16 @@ async function startServer() {
   // Unknown API route handler
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'المسار غير موجود' });
+  });
+
+  // Always return JSON for unexpected API errors
+  app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      console.error('[api-error]', err.message);
+      res.status(500).json({ error: 'حدث خطأ داخلي في الخادم، حاول مجدداً' });
+      return;
+    }
+    next(err);
   });
 
   // Standalone zero-build Admin Dashboard mounted at /dashboard

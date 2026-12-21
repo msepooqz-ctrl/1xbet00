@@ -760,7 +760,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           false
         );
         if (!res.ok || !res.data.token || !res.data.id || !res.data.password) {
-          pushToast(res.data.error || 'تعذر إنشاء الحساب، حاول مجدداً', undefined, 'error');
+          const fallback =
+            res.status === 404 || res.status === 405
+              ? 'الخادم الخلفي غير متصل على هذا الرابط (استضافة ثابتة بدون Node.js) — افتح رابط النشر الكامل للمنصة'
+              : 'تعذر إنشاء الحساب، حاول مجدداً';
+          pushToast(res.data.error || fallback, undefined, 'error', 5500);
           return null;
         }
         tokenRef.current = res.data.token;
@@ -791,7 +795,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           false
         );
         if (!res.ok || !res.data.token || !res.data.id || !res.data.password) {
-          pushToast(res.data.error || 'تعذر إنشاء الحساب', undefined, 'error');
+          const fallback =
+            res.status === 404 || res.status === 405
+              ? 'الخادم الخلفي غير متصل على هذا الرابط (استضافة ثابتة بدون Node.js) — افتح رابط النشر الكامل للمنصة'
+              : 'تعذر إنشاء الحساب';
+          pushToast(res.data.error || fallback, undefined, 'error', 5500);
           return null;
         }
         tokenRef.current = res.data.token;
@@ -831,7 +839,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           false
         );
         if (!res.ok || !res.data.token) {
-          pushToast(res.data.error || 'المعرّف أو كلمة المرور غير صحيحة', undefined, 'error');
+          const fallback =
+            res.status === 404 || res.status === 405
+              ? 'الخادم الخلفي غير متصل على هذا الرابط (استضافة ثابتة بدون Node.js) — افتح رابط النشر الكامل للمنصة'
+              : 'المعرّف أو كلمة المرور غير صحيحة';
+          pushToast(res.data.error || fallback, undefined, 'error', 5500);
           return false;
         }
         tokenRef.current = res.data.token;
