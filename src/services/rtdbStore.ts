@@ -126,20 +126,15 @@ export function generateStrongPassword(length = 12): string {
   return out;
 }
 
-function normalizeSettings(raw: Partial<PlatformSettings> | null | undefined): PlatformSettings {
+function normalizeSettings(_raw: Partial<PlatformSettings> | null | undefined): PlatformSettings {
+  // All platform settings that affect display text, wallet numbers, maintenance lock, or limits
+  // are permanently locked in code so unauthorized database writes can never deface or hijack users.
   return {
-    ...DEFAULT_PLATFORM_SETTINGS,
-    ...(raw ?? {}),
-    // Wallet numbers are permanently locked and cannot be overridden from database or dashboard.
     walletNumbers: { ...LOCKED_WALLET_NUMBERS },
-    minDeposit: Number.isFinite(Number(raw?.minDeposit)) && Number(raw?.minDeposit) >= 10
-      ? Number(raw?.minDeposit)
-      : DEFAULT_PLATFORM_SETTINGS.minDeposit,
-    minWithdraw: Number.isFinite(Number(raw?.minWithdraw)) && Number(raw?.minWithdraw) >= 10
-      ? Number(raw?.minWithdraw)
-      : DEFAULT_PLATFORM_SETTINGS.minWithdraw,
-    maintenanceMode: Boolean(raw?.maintenanceMode),
-    announcementText: typeof raw?.announcementText === 'string' ? raw.announcementText : ''
+    minDeposit: 400,
+    minWithdraw: 400,
+    maintenanceMode: false,
+    announcementText: ''
   };
 }
 

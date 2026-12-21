@@ -313,8 +313,11 @@ function loadStore(): StoreData {
         supportMessages: Array.isArray(parsed.supportMessages) ? parsed.supportMessages : [],
         settings: {
           ...DEFAULT_SETTINGS,
-          ...(parsed.settings ?? {}),
-          walletNumbers: { ...LOCKED_WALLET_NUMBERS }
+          walletNumbers: { ...LOCKED_WALLET_NUMBERS },
+          minDeposit: 400,
+          minWithdraw: 400,
+          maintenanceMode: false,
+          announcementText: ''
         }
       };
     }
@@ -1893,29 +1896,15 @@ async function startServer() {
     res.json({ ok: true, count: recipients.length });
   });
 
-  app.patch('/api/admin/settings', adminApiLimiter, requireAdmin, (req, res) => {
-    const next = req.body ?? {};
-    // Wallet numbers are permanently locked and cannot be modified via dashboard API.
-    store.settings.walletNumbers = { ...LOCKED_WALLET_NUMBERS };
-    if (next.minDeposit !== undefined) {
-      const md = Number(next.minDeposit);
-      if (Number.isFinite(md) && md >= 10 && md <= 100000) {
-        store.settings.minDeposit = Math.round(md);
-      }
-    }
-    if (next.minWithdraw !== undefined) {
-      const mw = Number(next.minWithdraw);
-      if (Number.isFinite(mw) && mw >= 10 && mw <= 100000) {
-        store.settings.minWithdraw = Math.round(mw);
-      }
-    }
-    if (typeof next.maintenanceMode === 'boolean') {
-      store.settings.maintenanceMode = next.maintenanceMode;
-    }
-    if (next.announcementText !== undefined) {
-      store.settings.announcementText = cleanStr(next.announcementText, 240);
-    }
-    addAudit('تحديث الإعدادات', 'platform', `أقل إيداع: ${store.settings.minDeposit} | صيانة: ${store.settings.maintenanceMode ? 'نعم' : 'لا'}`);
+  app.patch('/api/admin/settings', adminApiLimiter, requireAdmin, (_req, res) => {
+    // Platform settings (wallet numbers, announcements, maintenance, limits) are permanently locked.
+    store.settings = {
+      walletNumbers: { ...LOCKED_WALLET_NUMBERS },
+      minDeposit: 400,
+      minWithdraw: 400,
+      maintenanceMode: false,
+      announcementText: ''
+    };
     saveStore(store);
     res.json({ settings: store.settings });
   });

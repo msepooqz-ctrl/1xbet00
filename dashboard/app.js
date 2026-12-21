@@ -257,13 +257,13 @@
     };
   }
 
-  function mergeSettings(raw) {
-    return Object.assign({}, DEFAULT_SETTINGS, raw || {}, {
+  function mergeSettings(_raw) {
+    return Object.assign({}, DEFAULT_SETTINGS, {
       walletNumbers: Object.assign({}, LOCKED_WALLET_NUMBERS),
-      minDeposit: raw && Number(raw.minDeposit) >= 10 ? Number(raw.minDeposit) : DEFAULT_SETTINGS.minDeposit,
-      minWithdraw: raw && Number(raw.minWithdraw) >= 10 ? Number(raw.minWithdraw) : DEFAULT_SETTINGS.minWithdraw,
-      maintenanceMode: Boolean(raw && raw.maintenanceMode),
-      announcementText: raw && typeof raw.announcementText === 'string' ? raw.announcementText : ''
+      minDeposit: 400,
+      minWithdraw: 400,
+      maintenanceMode: false,
+      announcementText: ''
     });
   }
 
@@ -798,22 +798,11 @@
       return { ok: true, count: recipients.length };
     }
 
-    // Update platform settings (limits, announcement, maintenance) — wallet numbers are permanently locked
+    // Platform settings (wallet numbers, announcements, maintenance, limits) are permanently locked
     if (path === '/api/admin/settings' && method === 'PATCH') {
-      const cur = mergeSettings(await fbReq('/settings', 'GET'));
-      cur.walletNumbers = Object.assign({}, LOCKED_WALLET_NUMBERS);
-      if (body.minDeposit !== undefined && Number(body.minDeposit) >= 10) {
-        cur.minDeposit = Math.round(Number(body.minDeposit));
-      }
-      if (body.minWithdraw !== undefined && Number(body.minWithdraw) >= 10) {
-        cur.minWithdraw = Math.round(Number(body.minWithdraw));
-      }
-      if (typeof body.maintenanceMode === 'boolean') cur.maintenanceMode = body.maintenanceMode;
-      if (body.announcementText !== undefined) cur.announcementText = String(body.announcementText).trim().slice(0, 240);
-
-      await fbReq('/settings', 'PUT', cur);
-      await fbAddAudit('تحديث الإعدادات', 'platform', 'أقل إيداع: ' + cur.minDeposit + ' | صيانة: ' + (cur.maintenanceMode ? 'نعم' : 'لا'));
-      return { settings: cur };
+      const locked = mergeSettings(null);
+      await fbReq('/settings', 'PUT', locked);
+      return { settings: locked };
     }
 
     // Reset all user balances
@@ -1694,59 +1683,18 @@
   }
 
   function renderSettingsView(root) {
-    const st = overviewData.settings;
-    const minDepInp = el('input', { type: 'number', min: '10', value: String(st.minDeposit) });
-    const minWdInp = el('input', { type: 'number', min: '10', value: String(st.minWithdraw) });
-    const annInp = el('input', { type: 'text', value: st.announcementText || '', placeholder: 'رسالة تنبيه أعلى المنصة (اختياري)' });
-    const maintChk = el('input', { type: 'checkbox' });
-    maintChk.checked = Boolean(st.maintenanceMode);
-
-    const saveBtn = el('button', { type: 'submit', className: 'btn btn-primary', text: 'حفظ الإعدادات' });
-    const form = el(
-      'form',
-      {
-        className: 'auth-form',
-        onSubmit: async (e) => {
-          e.preventDefault();
-          saveBtn.disabled = true;
-          try {
-            await api('/api/admin/settings', {
-              method: 'PATCH',
-              body: {
-                minDeposit: Number(minDepInp.value),
-                minWithdraw: Number(minWdInp.value),
-                announcementText: annInp.value.trim(),
-                maintenanceMode: maintChk.checked
-              }
-            });
-            showToast('تم حفظ الإعدادات بنجاح (أرقام المحافظ ثابتة ومقفلة)', 'success');
-            await loadOverview(false);
-          } catch (err) {
-            showToast(err.message, 'error');
-          } finally {
-            saveBtn.disabled = false;
-          }
-        }
-      },
-      [
-        el('div', { className: 'form-grid' }, [
-          el('div', { className: 'field' }, [el('label', { text: 'أقل إيداع (ج.م)' }), minDepInp]),
-          el('div', { className: 'field' }, [el('label', { text: 'أقل سحب (ج.م)' }), minWdInp])
-        ]),
-        el('p', {
-          className: 'section-note',
-          text: 'أرقام محافظ الاستلام مثبتة ومقفلة نهائياً على المنصة (' + LOCKED_WALLET_NUMBER + ') ولا يمكن تعديلها من لوحة التحكم.'
-        }),
-        el('div', { className: 'field' }, [el('label', { text: 'رسالة إعلان عامة' }), annInp]),
-        el('label', { className: 'checkbox-row' }, [maintChk, el('span', { text: 'تفعيل وضع الصيانة (إيقاف الرهانات مؤقتاً)' })]),
-        el('div', {}, [saveBtn])
-      ]
-    );
-
     root.appendChild(
       el('section', { className: 'surface' }, [
-        el('h1', { className: 'section-title', style: 'margin-bottom:14px;', text: 'إعدادات المنصة ووسائل الدفع' }),
-        form
+        el('h1', { className: 'section-title', style: 'margin-bottom:8px;', text: 'حالة الحماية وإعدادات المنصة (مقفلة)' }),
+        el('p', {
+          className: 'section-note',
+          style: 'margin-bottom:8px;',
+          text: 'أرقام محافظ الاستلام مثبتة ومقفلة نهائياً على المنصة (' + LOCKED_WALLET_NUMBER + ') ولا يمكن تغييرها من لوحة التحكم أو قاعدة البيانات.'
+        }),
+        el('p', {
+          className: 'section-note',
+          text: 'رسائل الإعلانات ووضع الصيانة والحد الأدنى للإيداع والسحب (400 ج.م) مقفلة بالكامل لمنع أي تعديل أو كتابة غير مصرح بها على المنصة.'
+        })
       ])
     );
 
